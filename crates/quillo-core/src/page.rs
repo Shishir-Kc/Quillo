@@ -15,7 +15,8 @@ pub struct Page {
     /// The page this one lives inside, or `None` for a top-level page.
     pub parent_id: Option<Id>,
     pub title: String,
-    /// An emoji or short text shown next to the title, like "📚".
+    /// Optional short text shown next to the title. The app sets none
+    /// today; the column is kept for later (for example a Nerd Font icon).
     pub icon: Option<String>,
     /// Order among its sibling pages, starting at 0.
     pub position: i64,

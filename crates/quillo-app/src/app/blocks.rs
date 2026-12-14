@@ -29,6 +29,8 @@ pub(crate) enum Action {
     /// Add a first block inside an empty toggle.
     AddChild(Id),
     Delete(Id),
+    /// Fill the blank page from the template with this key.
+    UseTemplate(&'static str),
     /// A click in the empty space under the last block.
     ClickBelow,
     OpenPage(Id),
@@ -68,6 +70,7 @@ impl Quillo {
             Action::Delete(id) => self.delete_block(id),
             Action::ClickBelow => self.click_below(),
             Action::OpenPage(id) => self.open_page(id),
+            Action::UseTemplate(key) => self.use_template_here(key),
         }
     }
 

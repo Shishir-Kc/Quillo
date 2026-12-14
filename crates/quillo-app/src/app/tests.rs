@@ -283,3 +283,49 @@ fn ctrl_shift_n_makes_a_page_inside_the_open_one() {
     assert_ne!(child, parent);
     assert_eq!(app.page(child).unwrap().parent_id, Some(parent));
 }
+
+#[test]
+fn a_blank_page_takes_a_template() {
+    let mut app = app();
+    assert!(app.page_is_blank());
+    app.apply(Action::UseTemplate("meeting_notes"));
+    let page = app.page(app.current.unwrap()).unwrap().clone();
+    assert!(page.title.starts_with("Meeting notes "));
+    assert_eq!(app.title_edit, page.title);
+    assert!(!app.page_is_blank());
+    let kinds: Vec<&str> = shape(&app).iter().map(|r| r.1).collect();
+    assert!(kinds.contains(&"heading"));
+    assert_eq!(*kinds.last().unwrap(), "to_do");
+    // the cursor waits in the first empty block (Attendees is filled, Agenda's item is empty)
+    let (focused, _) = app.focus.unwrap();
+    assert!(app.block(focused).unwrap().content.plain_text().is_empty());
+}
+
+#[test]
+fn new_page_from_a_template_goes_inside_the_parent() {
+    let mut app = app();
+    let parent = app.current.unwrap();
+    app.new_from_template(Some(parent), "meeting_notes");
+    let child = app.current.unwrap();
+    assert_ne!(child, parent);
+    assert_eq!(app.page(child).unwrap().parent_id, Some(parent));
+    assert!(app.expanded.contains(&parent));
+    assert!(!app.rows.is_empty());
+    // an unknown key changes nothing
+    app.new_from_template(None, "no_such_template");
+    assert_eq!(app.current, Some(child));
+}
+
+#[test]
+fn no_emojis_in_the_starting_pages() {
+    let app = Quillo::with_store(Store::in_memory().unwrap(), None);
+    let is_emoji = |c: char| ('\u{2600}'..='\u{27BF}').contains(&c) || c as u32 >= 0x1F000;
+    for page in &app.pages {
+        assert!(page.icon.is_none(), "{} has an icon", page.title);
+        assert!(!page.title.chars().any(is_emoji), "{}", page.title);
+        for b in app.store.blocks(page.id).unwrap() {
+            let text = b.content.plain_text();
+            assert!(!text.chars().any(is_emoji), "{text}");
+        }
+    }
+}

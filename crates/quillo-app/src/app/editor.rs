@@ -153,15 +153,15 @@ impl Quillo {
                 let subpages: Vec<_> = self
                     .children_of(Some(page_id))
                     .into_iter()
-                    .map(|s| (s.id, s.title.clone(), s.icon.clone()))
+                    .map(|s| (s.id, s.title.clone()))
                     .collect();
                 if !subpages.is_empty() {
                     ui.add_space(12.0);
                 }
-                for (id, title, emoji) in subpages {
+                for (id, title) in subpages {
                     ui.horizontal(|ui| {
                         ui.add_space(pad);
-                        let mark = emoji.unwrap_or_else(|| icon::FILE.to_string());
+                        let mark = icon::FILE;
                         let name = if title.is_empty() {
                             "Untitled".into()
                         } else {
@@ -179,6 +179,37 @@ impl Quillo {
                             actions.push(TitleOrBlock::Block(Action::OpenPage(id)));
                         }
                     });
+                }
+
+                // a blank page offers templates
+                if self.page_is_blank() {
+                    ui.add_space(18.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        ui.label(
+                            egui::RichText::new("Start with a template")
+                                .size(14.0)
+                                .color(p.muted),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    for t in self.templates() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(pad);
+                            let text = egui::RichText::new(format!("{}  {}", icon::FILES, t.name))
+                                .size(TEXT_SIZE)
+                                .color(p.text);
+                            if ui
+                                .add(egui::Button::new(text).frame(false))
+                                .on_hover_text(t.description)
+                                .clicked()
+                            {
+                                actions.push(TitleOrBlock::Block(Action::UseTemplate(t.key)));
+                            }
+                            ui.label(egui::RichText::new(t.description).size(13.0).color(p.muted));
+                        });
+                        ui.add_space(4.0);
+                    }
                 }
 
                 // the space below: a click starts a new line at the end

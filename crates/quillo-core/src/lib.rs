@@ -20,11 +20,13 @@ pub mod block;
 pub mod error;
 pub mod page;
 pub mod rich_text;
+pub mod template;
 
 pub use block::{Block, BlockContent, BlockKind, BlockNode, CodeLanguage, HeadingLevel};
 pub use error::{CoreError, Result};
 pub use page::{Page, PageDetail};
 pub use rich_text::{Annotations, RichText, TextSpan};
+pub use template::{Template, TemplateBlock, TemplateContext};
 
 /// Every page and block is identified by a UUID (version 7, so ids sort by
 /// creation time, which keeps database indexes tidy).

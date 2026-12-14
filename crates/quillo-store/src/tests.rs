@@ -109,8 +109,8 @@ fn rename_and_icon() {
     let p = page(&mut s, "Old", None);
     assert_eq!(s.rename_page(p.id, "New").unwrap().title, "New");
     assert_eq!(
-        s.set_page_icon(p.id, Some("📚")).unwrap().icon.as_deref(),
-        Some("📚")
+        s.set_page_icon(p.id, Some("MOD")).unwrap().icon.as_deref(),
+        Some("MOD")
     );
     assert!(matches!(
         s.rename_page(new_id(), "x"),
@@ -368,4 +368,63 @@ fn delete_block_closes_gap_and_takes_children() {
     s.delete_block(a.id).unwrap();
     assert!(s.block(child.id).is_err());
     assert_eq!(texts(&s, p.id, None), ["b"]);
+}
+
+#[test]
+fn templates_fill_a_page_and_keep_a_typed_title() {
+    use quillo_core::template::{TemplateContext, meeting_notes};
+    let ctx = TemplateContext {
+        date: "2026-12-14".into(),
+        time: "09:30".into(),
+    };
+    let t = meeting_notes(&ctx);
+    let mut s = Store::in_memory().unwrap();
+
+    // a new page from the template gets its title and every block
+    let parent = s.create_page(NewPage::default()).unwrap();
+    let page = s.create_page_from_template(Some(parent.id), &t).unwrap();
+    assert_eq!(page.title, "Meeting notes 2026-12-14");
+    assert_eq!(page.parent_id, Some(parent.id));
+    let blocks = s.blocks(page.id).unwrap();
+    assert_eq!(blocks.len(), t.all_blocks().len());
+    assert_eq!(blocks[0].content.plain_text(), "Date: 2026-12-14");
+    assert_eq!(blocks.last().unwrap().content.kind(), "to_do");
+    let positions: Vec<i64> = blocks.iter().map(|b| b.position).collect();
+    assert_eq!(positions, (0..blocks.len() as i64).collect::<Vec<_>>());
+
+    // on a page with a typed title, the title stays and old blocks go
+    let mine = s
+        .create_page(NewPage {
+            title: "Standup".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    s.create_block(
+        BlockPlace::end_of(mine.id),
+        quillo_core::BlockKind::Paragraph.empty(),
+    )
+    .unwrap();
+    let after = s.apply_template(mine.id, &t).unwrap();
+    assert_eq!(after.title, "Standup");
+    assert_eq!(s.blocks(mine.id).unwrap().len(), t.all_blocks().len());
+}
+
+#[test]
+fn template_children_are_nested() {
+    use quillo_core::{BlockKind, Template, TemplateBlock};
+    let t = Template {
+        key: "test",
+        name: "Test",
+        description: "",
+        title: "T".into(),
+        blocks: vec![
+            TemplateBlock::text(BlockKind::Toggle, "More")
+                .with_children(vec![TemplateBlock::text(BlockKind::Paragraph, "inside")]),
+        ],
+    };
+    let mut s = Store::in_memory().unwrap();
+    let page = s.create_page_from_template(None, &t).unwrap();
+    let tree = s.block_tree(page.id).unwrap();
+    assert_eq!(tree.len(), 1);
+    assert_eq!(tree[0].children[0].block.content.plain_text(), "inside");
 }

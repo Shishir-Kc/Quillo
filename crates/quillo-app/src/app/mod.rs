@@ -17,6 +17,7 @@
 mod blocks;
 mod editor;
 mod sidebar;
+mod templates;
 mod welcome;
 mod widgets;
 

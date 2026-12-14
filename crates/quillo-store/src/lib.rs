@@ -17,7 +17,8 @@ pub use error::{StoreError, StoreResult};
 
 use chrono::{DateTime, Utc};
 use quillo_core::{
-    Block, BlockContent, BlockNode, CoreError, Id, Page, PageDetail, new_id, page::validate_title,
+    Block, BlockContent, BlockNode, CoreError, Id, Page, PageDetail, Template, TemplateBlock,
+    new_id, page::validate_title,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use std::path::Path;
@@ -188,7 +189,7 @@ impl Store {
         self.page(id)
     }
 
-    /// Change or clear a page's icon (an emoji, say).
+    /// Change or clear a page's icon text.
     pub fn set_page_icon(&mut self, id: Id, icon: Option<&str>) -> StoreResult<Page> {
         let n = self.conn.execute(
             "UPDATE pages SET icon = ?2, updated_at = ?3 WHERE id = ?1",
@@ -259,36 +260,64 @@ impl Store {
     /// Add a block at `place`.
     pub fn create_block(&mut self, place: BlockPlace, content: BlockContent) -> StoreResult<Block> {
         let tx = self.conn.transaction()?;
-        check_block_parent(&tx, place, None)?;
-        let position = insert_slot_block(&tx, place, None)?;
-        let now = Utc::now();
-        let block = Block {
-            id: new_id(),
-            page_id: place.page_id,
-            parent_block_id: place.parent_block_id,
-            position,
-            content,
-            created_at: now,
-            updated_at: now,
-        };
-        tx.execute(
-            "INSERT INTO blocks
-               (id, page_id, parent_block_id, position, kind, content, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                block.id.to_string(),
-                block.page_id.to_string(),
-                block.parent_block_id.map(|p| p.to_string()),
-                block.position,
-                block.content.kind(),
-                to_json(&block.content),
-                ts(now),
-                ts(now),
-            ],
-        )?;
+        let block = insert_block(&tx, place, content)?;
         touch_page(&tx, place.page_id)?;
         tx.commit()?;
         Ok(block)
+    }
+
+    /// Fill a page from a template, all in one transaction: the page's blocks
+    /// are replaced by the template's, and an empty title takes the
+    /// template's title (a title you already typed is kept).
+    pub fn apply_template(&mut self, page_id: Id, template: &Template) -> StoreResult<Page> {
+        fn add(
+            tx: &Transaction,
+            page_id: Id,
+            parent: Option<Id>,
+            blocks: &[TemplateBlock],
+        ) -> StoreResult<()> {
+            for b in blocks {
+                let place = BlockPlace {
+                    page_id,
+                    parent_block_id: parent,
+                    position: None,
+                };
+                let block = insert_block(tx, place, b.content.clone())?;
+                add(tx, page_id, Some(block.id), &b.children)?;
+            }
+            Ok(())
+        }
+        validate_title(&template.title)?;
+        let tx = self.conn.transaction()?;
+        let page = get_page(&tx, page_id)?;
+        tx.execute(
+            "DELETE FROM blocks WHERE page_id = ?1",
+            [page_id.to_string()],
+        )?;
+        add(&tx, page_id, None, &template.blocks)?;
+        if page.title.trim().is_empty() {
+            tx.execute(
+                "UPDATE pages SET title = ?2 WHERE id = ?1",
+                params![page_id.to_string(), template.title],
+            )?;
+        }
+        touch_page(&tx, page_id)?;
+        tx.commit()?;
+        self.page(page_id)
+    }
+
+    /// Make a new page (see [`Store::create_page`]) already filled from a
+    /// template.
+    pub fn create_page_from_template(
+        &mut self,
+        parent_id: Option<Id>,
+        template: &Template,
+    ) -> StoreResult<Page> {
+        let page = self.create_page(NewPage {
+            parent_id,
+            ..Default::default()
+        })?;
+        self.apply_template(page.id, template)
     }
 
     /// One block by id.
@@ -402,6 +431,38 @@ impl Store {
 
 const PAGE_COLS: &str = "id, parent_id, title, icon, position, created_at, updated_at";
 const BLOCK_COLS: &str = "id, page_id, parent_block_id, position, content, created_at, updated_at";
+
+/// Insert one block at `place` (checked like any other block) and return it.
+fn insert_block(tx: &Transaction, place: BlockPlace, content: BlockContent) -> StoreResult<Block> {
+    check_block_parent(tx, place, None)?;
+    let position = insert_slot_block(tx, place, None)?;
+    let now = Utc::now();
+    let block = Block {
+        id: new_id(),
+        page_id: place.page_id,
+        parent_block_id: place.parent_block_id,
+        position,
+        content,
+        created_at: now,
+        updated_at: now,
+    };
+    tx.execute(
+        "INSERT INTO blocks
+           (id, page_id, parent_block_id, position, kind, content, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            block.id.to_string(),
+            block.page_id.to_string(),
+            block.parent_block_id.map(|p| p.to_string()),
+            block.position,
+            block.content.kind(),
+            to_json(&block.content),
+            ts(now),
+            ts(now),
+        ],
+    )?;
+    Ok(block)
+}
 
 fn not_found(what: &'static str, id: Id) -> StoreError {
     StoreError::NotFound { what, id }

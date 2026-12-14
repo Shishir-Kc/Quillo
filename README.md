@@ -42,6 +42,23 @@ The first start makes a "Welcome to Quillo" page that shows the keys.
 | `Ctrl+Enter` in a code block | leave it (plain `Enter` is a new line in code) |
 | Hover a block | `+` adds a block below, the grip opens Turn into and Delete |
 
+### Templates
+
+Quillo leans toward getting work done, not only keeping notes, so it has
+templates: ready-made pages you fill in.
+
+- The second button at the top of the sidebar makes a new page from a template.
+- Right-click a page, then **New from template inside**, to put one under it.
+- Any blank page lists the templates under **Start with a template**.
+
+**Meeting notes** fills in today's date and the time, then gives you
+Attendees, Agenda, Notes, Decisions and Action items (as to-dos you can tick).
+
+Templates live in `crates/quillo-core/src/template.rs`. To add one, write a
+function that returns a `Template` and add it to `builtin()`; the menus pick it
+up by themselves. Quillo uses no emojis anywhere, so keep templates to plain
+text (a test checks this).
+
 Start a line with these to change its kind (the same shortcuts as Notion):
 
 | Type | Becomes |
@@ -70,7 +87,7 @@ crates/
 
 ### quillo-core: the model
 
-- A **page** has an id, a title, an optional icon, an optional parent page
+- A **page** has an id, a title, an optional parent page
   (that is how nesting works), and a `position` among its sibling pages.
 - A **block** belongs to a page, may sit under another block
   (`parent_block_id`, which is how toggles and indented lists work), has a
