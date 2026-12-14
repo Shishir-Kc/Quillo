@@ -12,3 +12,8 @@ path = "src/main.rs"
 quillo-core.workspace = true
 quillo-store.workspace = true
 eframe.workspace = true
+ureq = { version = "3.6.0", features = ["json"] }
+notify-rust = "4.19.0"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+chrono.workspace = true

@@ -329,3 +329,155 @@ fn no_emojis_in_the_starting_pages() {
         }
     }
 }
+
+// ---------------------------------------------------------------- reminders
+
+/// A to-do due at `due` on the open page.
+fn to_do_due(app: &mut Quillo, text: &str, due: chrono::NaiveDateTime) -> Id {
+    let a = *app.rows.last().map(|r| &r.id).unwrap();
+    app.apply(Action::Edited(a, format!("[] {text}")));
+    app.apply(Action::SetDue(a, Some(due)));
+    a
+}
+
+fn at(s: &str) -> chrono::NaiveDateTime {
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+}
+
+#[test]
+fn a_due_date_is_saved_and_listed() {
+    let mut app = app();
+    let a = to_do_due(&mut app, "send the deck", at("2026-12-15 17:00"));
+    assert!(matches!(
+        app.store.block(a).unwrap().content,
+        BlockContent::ToDo { due: Some(_), .. }
+    ));
+    app.check_reminders(at("2026-12-14 09:00"));
+    assert_eq!(app.remind.upcoming.len(), 1);
+    assert_eq!(app.remind.upcoming[0].text, "send the deck");
+
+    // ticking keeps the date but takes it off the list
+    app.apply(Action::ToggleCheck(a));
+    assert!(matches!(
+        app.store.block(a).unwrap().content,
+        BlockContent::ToDo {
+            checked: true,
+            due: Some(_),
+            ..
+        }
+    ));
+    app.check_reminders(at("2026-12-14 09:00"));
+    assert!(app.remind.upcoming.is_empty());
+
+    // and Clear takes the date away
+    app.apply(Action::SetDue(a, None));
+    assert!(matches!(
+        app.store.block(a).unwrap().content,
+        BlockContent::ToDo { due: None, .. }
+    ));
+}
+
+#[test]
+fn reminders_go_out_once_each() {
+    let mut app = app();
+    to_do_due(&mut app, "call Ishan", at("2026-12-15 17:00"));
+    assert!(app.check_reminders(at("2026-12-15 16:00")).is_empty());
+    let heads_up = app.check_reminders(at("2026-12-15 16:52"));
+    assert_eq!(heads_up.len(), 1);
+    assert_eq!(heads_up[0].kind, quillo_core::ReminderKind::HeadsUp);
+    assert!(app.check_reminders(at("2026-12-15 16:55")).is_empty());
+    let due = app.check_reminders(at("2026-12-15 17:00"));
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].kind, quillo_core::ReminderKind::Due);
+    assert!(app.check_reminders(at("2026-12-15 17:30")).is_empty());
+}
+
+#[test]
+fn reminders_can_be_turned_off() {
+    let mut app = app();
+    to_do_due(&mut app, "pay rent", at("2026-12-15 17:00"));
+    app.remind.enabled = false;
+    assert!(app.check_reminders(at("2026-12-15 17:00")).is_empty());
+    // the list still shows what is coming
+    assert_eq!(app.remind.upcoming.len(), 1);
+    // turned back on, the missed one still comes once
+    app.remind.enabled = true;
+    assert_eq!(app.check_reminders(at("2026-12-15 17:01")).len(), 1);
+}
+
+#[test]
+fn moving_the_date_reminds_again() {
+    let mut app = app();
+    let a = to_do_due(&mut app, "review PR", at("2026-12-15 17:00"));
+    assert_eq!(app.check_reminders(at("2026-12-15 17:00")).len(), 1);
+    app.apply(Action::SetDue(a, Some(at("2026-12-16 10:00"))));
+    assert!(app.check_reminders(at("2026-12-15 17:05")).is_empty());
+    assert_eq!(app.check_reminders(at("2026-12-16 10:00")).len(), 1);
+}
+
+#[test]
+fn typed_dates_become_actions() {
+    let id = quillo_core::new_id();
+    let now = at("2026-12-14 12:00");
+    assert!(matches!(
+        reminders::due_action(id, "tomorrow 9am", now),
+        Some(Action::SetDue(_, Some(d))) if d == at("2026-12-15 09:00")
+    ));
+    assert!(matches!(
+        reminders::due_action(id, "  ", now),
+        Some(Action::SetDue(_, None))
+    ));
+    assert!(reminders::due_action(id, "whenever", now).is_none());
+}
+
+#[test]
+fn the_window_hands_reminders_to_the_notifier() {
+    use std::sync::{Arc, Mutex};
+    let mut app = app();
+    let shown: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let log = shown.clone();
+    let cfg = crate::remind::ai::AiConfig {
+        mode: crate::remind::ai::Mode::Off,
+        ..crate::remind::ai::AiConfig::from_env()
+    };
+    app.remind.notifier = Some(crate::remind::Notifier::start(
+        cfg,
+        Box::new(move |t: &str, b: &str| {
+            log.lock().unwrap().push((t.into(), b.into()));
+            Ok(())
+        }),
+    ));
+    to_do_due(&mut app, "send the invoice", at("2026-12-15 17:00"));
+    app.check_reminders(at("2026-12-15 17:00"));
+    for _ in 0..200 {
+        if !shown.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let shown = shown.lock().unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].0, "Due now");
+    assert!(shown[0].1.contains("send the invoice"), "{:?}", shown[0]);
+}
+
+#[test]
+fn due_chip_and_upcoming_list_draw() {
+    let mut app = app();
+    let page = app.current.unwrap();
+    to_do_due(
+        &mut app,
+        "draw me",
+        reminders::now() + chrono::Duration::hours(3),
+    );
+    app.check_reminders(reminders::now());
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    // clicking the list opens the page
+    app.new_page(None);
+    assert_ne!(app.current, Some(page));
+    app.check_reminders(reminders::now());
+    assert_eq!(app.remind.upcoming[0].page_id, page);
+}

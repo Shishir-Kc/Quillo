@@ -16,6 +16,7 @@
 
 mod blocks;
 mod editor;
+mod reminders;
 mod sidebar;
 mod templates;
 mod welcome;
@@ -88,6 +89,8 @@ pub(crate) struct Quillo {
     narrow: bool,
     /// Page waiting for "Delete?" to be answered.
     pending_delete: Option<Id>,
+    /// Reminders: the worker, the settings and the Upcoming list.
+    remind: reminders::RemindState,
     /// A short message in the corner, like an error, and when it was shown.
     notice: Option<(String, Instant)>,
 }
@@ -99,7 +102,7 @@ impl Quillo {
         if let Some(dir) = db_path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        match Store::open(&db_path) {
+        let mut app = match Store::open(&db_path) {
             Ok(store) => Self::with_store(store, Some(db_path)),
             Err(e) => {
                 // Still start, so the message can be read, but keep nothing.
@@ -113,7 +116,9 @@ impl Quillo {
                 ));
                 app
             }
-        }
+        };
+        app.start_reminders();
+        app
     }
 
     /// App state over `store`, without any egui setup (also used by tests).
@@ -138,6 +143,7 @@ impl Quillo {
             narrow: false,
             pending_delete: None,
             notice: None,
+            remind: reminders::RemindState::default(),
         };
         app.reload_pages();
         if app.pages.is_empty() {
@@ -407,6 +413,7 @@ impl eframe::App for Quillo {
         let ctx = ui.ctx().clone();
         let p = self.pal();
         self.shortcuts(&ctx);
+        self.reminder_tick(&ctx);
 
         // narrow window: give the page the room (the sidebar can still be opened by hand)
         let win_w = ui.available_width();

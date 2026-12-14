@@ -428,3 +428,77 @@ fn template_children_are_nested() {
     assert_eq!(tree.len(), 1);
     assert_eq!(tree[0].children[0].block.content.plain_text(), "inside");
 }
+
+#[test]
+fn due_items_and_sent_reminders() {
+    use chrono::NaiveDate;
+    use quillo_core::ReminderKind;
+    let due = NaiveDate::from_ymd_opt(2026, 12, 14)
+        .unwrap()
+        .and_hms_opt(17, 0, 0)
+        .unwrap();
+    let mut s = store();
+    let p = page(&mut s, "Standup", None);
+    let todo = |text: &str, checked: bool, due| BlockContent::ToDo {
+        text: RichText::plain(text),
+        checked,
+        due,
+    };
+    let open = s
+        .create_block(
+            BlockPlace::end_of(p.id),
+            todo("Send the deck", false, Some(due)),
+        )
+        .unwrap();
+    s.create_block(
+        BlockPlace::end_of(p.id),
+        todo("done already", true, Some(due)),
+    )
+    .unwrap();
+    s.create_block(BlockPlace::end_of(p.id), todo("no date", false, None))
+        .unwrap();
+
+    let items = s.due_items().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text, "Send the deck");
+    assert_eq!(items[0].page_title, "Standup");
+    assert_eq!(items[0].due, due);
+
+    assert!(!s.reminder_sent(open.id, due, ReminderKind::Due).unwrap());
+    s.mark_reminder_sent(open.id, due, ReminderKind::Due)
+        .unwrap();
+    s.mark_reminder_sent(open.id, due, ReminderKind::Due)
+        .unwrap(); // twice is fine
+    assert!(s.reminder_sent(open.id, due, ReminderKind::Due).unwrap());
+    assert!(
+        !s.reminder_sent(open.id, due, ReminderKind::HeadsUp)
+            .unwrap()
+    );
+    // a new due time is a new reminder
+    let later = due + chrono::Duration::hours(1);
+    assert!(!s.reminder_sent(open.id, later, ReminderKind::Due).unwrap());
+    // deleting the block forgets its reminders
+    s.delete_block(open.id).unwrap();
+    assert!(s.due_items().unwrap().is_empty());
+}
+
+#[test]
+fn version_1_files_are_upgraded() {
+    let dir = std::env::temp_dir().join(format!("quillo-v1-{}", quillo_core::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("old.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(include_str!("schema.sql")).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert!(s.due_items().unwrap().is_empty());
+    let v: i64 = s
+        .conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2);
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

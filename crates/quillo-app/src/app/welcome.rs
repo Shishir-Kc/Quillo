@@ -56,6 +56,12 @@ pub(crate) fn create(store: &mut Store) -> StoreResult<()> {
         BlockKind::Paragraph,
         "Start meeting notes and other ready-made pages from the template button at the top of the sidebar, or pick one on any blank page.",
     )?;
+    add(store, BlockKind::Heading2, "Reminders")?;
+    add(
+        store,
+        BlockKind::Paragraph,
+        "Give a to-do a due date with the clock at the end of its line: type tomorrow 9am, fri 5pm or in 2h. Quillo reminds you 10 minutes before and when it's due. The bell at the top of the sidebar turns reminders off or picks a model to word them.",
+    )?;
     store.create_block(
         at,
         BlockContent::Code {

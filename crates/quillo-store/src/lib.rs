@@ -17,15 +17,15 @@ pub use error::{StoreError, StoreResult};
 
 use chrono::{DateTime, Utc};
 use quillo_core::{
-    Block, BlockContent, BlockNode, CoreError, Id, Page, PageDetail, Template, TemplateBlock,
-    new_id, page::validate_title,
+    Block, BlockContent, BlockNode, CoreError, DueItem, Id, Page, PageDetail, ReminderKind,
+    Template, TemplateBlock, new_id, page::validate_title,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use std::path::Path;
 
 /// The schema version this code writes. Bump it and add a step to
 /// `migrate` when the tables change.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// What to create a page with.
 #[derive(Debug, Clone, Default)]
@@ -99,6 +99,9 @@ impl Store {
         let tx = self.conn.transaction()?;
         if version < 1 {
             tx.execute_batch(include_str!("schema.sql"))?;
+        }
+        if version < 2 {
+            tx.execute_batch(include_str!("schema_v2.sql"))?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -320,6 +323,82 @@ impl Store {
         self.apply_template(page.id, template)
     }
 
+    // ------------------------------------------------------------- reminders
+
+    /// Every unticked to-do that has a due date, with its page's title.
+    pub fn due_items(&self) -> StoreResult<Vec<DueItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT b.id, b.page_id, p.title, b.content
+               FROM blocks b JOIN pages p ON p.id = b.page_id
+              WHERE b.kind = 'to_do'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, page_id, page_title, json) = row?;
+            let content: BlockContent = serde_json::from_str(&json)
+                .map_err(|e| StoreError::Corrupt(format!("block {id}: {e}")))?;
+            if let BlockContent::ToDo {
+                text,
+                checked: false,
+                due: Some(due),
+            } = content
+            {
+                out.push(DueItem {
+                    block_id: parse_id(&id)?,
+                    page_id: parse_id(&page_id)?,
+                    page_title,
+                    text: text.to_plain_string(),
+                    due,
+                });
+            }
+        }
+        out.sort_by_key(|i| i.due);
+        Ok(out)
+    }
+
+    /// Whether this reminder already went out.
+    pub fn reminder_sent(
+        &self,
+        block_id: Id,
+        due: chrono::NaiveDateTime,
+        kind: ReminderKind,
+    ) -> StoreResult<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM reminders_sent WHERE block_id = ?1 AND due = ?2 AND kind = ?3",
+            params![block_id.to_string(), due_key(due), kind.as_str()],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Remember that this reminder went out.
+    pub fn mark_reminder_sent(
+        &mut self,
+        block_id: Id,
+        due: chrono::NaiveDateTime,
+        kind: ReminderKind,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO reminders_sent (block_id, due, kind, sent_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                block_id.to_string(),
+                due_key(due),
+                kind.as_str(),
+                ts(Utc::now())
+            ],
+        )?;
+        Ok(())
+    }
+
     /// One block by id.
     pub fn block(&self, id: Id) -> StoreResult<Block> {
         get_block(&self.conn, id)
@@ -462,6 +541,11 @@ fn insert_block(tx: &Transaction, place: BlockPlace, content: BlockContent) -> S
         ],
     )?;
     Ok(block)
+}
+
+/// How a due time is written in `reminders_sent`.
+fn due_key(due: chrono::NaiveDateTime) -> String {
+    due.format("%Y-%m-%dT%H:%M:%S").to_string()
 }
 
 fn not_found(what: &'static str, id: Id) -> StoreError {

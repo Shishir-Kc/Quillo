@@ -72,6 +72,7 @@ impl Quillo {
                         self.expanded.extend(parents);
                     }
                 }
+                self.reminder_button(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(6.0);
                     if icon_button(ui, icon::SIDEBAR, "Hide sidebar (Ctrl+\\)", false).clicked() {
@@ -95,6 +96,17 @@ impl Quillo {
                     .inner_margin(Margin::symmetric(8, 0)),
             )
             .show(ui, |ui| self.db_row(ui));
+
+        if !self.remind.upcoming.is_empty() {
+            egui::Panel::bottom("upcoming")
+                .show_separator_line(true)
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.panel)
+                        .inner_margin(Margin::symmetric(8, 0)),
+                )
+                .show(ui, |ui| self.upcoming_list(ui));
+        }
 
         let mut acts = Vec::new();
         egui::ScrollArea::vertical()
