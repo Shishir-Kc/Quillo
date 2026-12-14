@@ -1,0 +1,13 @@
+[package]
+name = "quillo-store"
+description = "Quillo's storage layer: keeps pages and blocks in a local SQLite file."
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+quillo-core.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/quillo-core", "crates/quillo-store", "crates/quillo-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+quillo-core = { path = "crates/quillo-core" }
+quillo-store = { path = "crates/quillo-store" }
+
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+eframe = "0.37.0"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v7", "serde"] }

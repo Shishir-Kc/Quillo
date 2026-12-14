@@ -1,0 +1,14 @@
+[package]
+name = "quillo"
+description = "Quillo: a Notion-style notes app (egui desktop app, Notefy's look)."
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "quillo"
+path = "src/main.rs"
+
+[dependencies]
+quillo-core.workspace = true
+quillo-store.workspace = true
+eframe.workspace = true
