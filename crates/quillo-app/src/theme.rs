@@ -148,6 +148,7 @@ pub(crate) mod icon {
     pub const GRIPPER: &str = "\u{eb04}";
     pub const CHECK: &str = "\u{eab2}";
     pub const NEW_PAGE: &str = NEW_NOTE;
+    pub const BELL: &str = "\u{eaa2}";
 }
 
 pub(crate) fn install_fonts(ctx: &egui::Context) {

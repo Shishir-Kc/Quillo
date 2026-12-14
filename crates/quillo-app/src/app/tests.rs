@@ -3,7 +3,9 @@
 
 use super::blocks::Action;
 use super::*;
+use crate::remind::Act;
 use eframe::egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, vec2};
+use quillo_core::Reminder;
 use quillo_core::{BlockKind, RichText};
 use quillo_store::BlockPlace;
 
@@ -259,4 +261,313 @@ fn every_kind_draws_and_typing_reaches_the_block() {
     frame(&mut app, &ctx, vec![]);
     frame(&mut app, &ctx, vec![Event::Text("- ".into())]);
     assert_eq!(shape(&app)[1].1, "bulleted_list_item");
+}
+
+#[test]
+fn ctrl_shift_n_makes_a_page_inside_the_open_one() {
+    let mut app = app();
+    let parent = app.current.unwrap();
+    let ctx = egui::Context::default();
+    let ctrl_shift_n = Event::Key {
+        key: Key::N,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+    };
+    let input = RawInput {
+        events: vec![ctrl_shift_n],
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| app.shortcuts(ui.ctx()));
+    out.textures_delta.clear();
+    let child = app.current.unwrap();
+    assert_ne!(child, parent);
+    assert_eq!(app.page(child).unwrap().parent_id, Some(parent));
+}
+
+#[test]
+fn a_blank_page_takes_a_template() {
+    let mut app = app();
+    assert!(app.page_is_blank());
+    app.apply(Action::UseTemplate("meeting_notes"));
+    let page = app.page(app.current.unwrap()).unwrap().clone();
+    assert!(page.title.starts_with("Meeting notes "));
+    assert_eq!(app.title_edit, page.title);
+    assert!(!app.page_is_blank());
+    let kinds: Vec<&str> = shape(&app).iter().map(|r| r.1).collect();
+    assert!(kinds.contains(&"heading"));
+    assert_eq!(*kinds.last().unwrap(), "to_do");
+    // the cursor waits in the first empty block (Attendees is filled, Agenda's item is empty)
+    let (focused, _) = app.focus.unwrap();
+    assert!(app.block(focused).unwrap().content.plain_text().is_empty());
+}
+
+#[test]
+fn new_page_from_a_template_goes_inside_the_parent() {
+    let mut app = app();
+    let parent = app.current.unwrap();
+    app.new_from_template(Some(parent), "meeting_notes");
+    let child = app.current.unwrap();
+    assert_ne!(child, parent);
+    assert_eq!(app.page(child).unwrap().parent_id, Some(parent));
+    assert!(app.expanded.contains(&parent));
+    assert!(!app.rows.is_empty());
+    // an unknown key changes nothing
+    app.new_from_template(None, "no_such_template");
+    assert_eq!(app.current, Some(child));
+}
+
+#[test]
+fn no_emojis_in_the_starting_pages() {
+    let app = Quillo::with_store(Store::in_memory().unwrap(), None);
+    let is_emoji = |c: char| ('\u{2600}'..='\u{27BF}').contains(&c) || c as u32 >= 0x1F000;
+    for page in &app.pages {
+        assert!(page.icon.is_none(), "{} has an icon", page.title);
+        assert!(!page.title.chars().any(is_emoji), "{}", page.title);
+        for b in app.store.blocks(page.id).unwrap() {
+            let text = b.content.plain_text();
+            assert!(!text.chars().any(is_emoji), "{text}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- reminders
+
+/// A to-do due at `due` on the open page.
+fn to_do_due(app: &mut Quillo, text: &str, due: chrono::NaiveDateTime) -> Id {
+    let a = *app.rows.last().map(|r| &r.id).unwrap();
+    app.apply(Action::Edited(a, format!("[] {text}")));
+    app.apply(Action::SetDue(a, Some(due)));
+    a
+}
+
+fn at(s: &str) -> chrono::NaiveDateTime {
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+}
+
+#[test]
+fn a_due_date_is_saved_and_listed() {
+    let mut app = app();
+    let a = to_do_due(&mut app, "send the deck", at("2026-12-15 17:00"));
+    assert!(matches!(
+        app.store.block(a).unwrap().content,
+        BlockContent::ToDo { due: Some(_), .. }
+    ));
+    app.check_reminders(at("2026-12-14 09:00"));
+    assert_eq!(app.remind.upcoming.len(), 1);
+    assert_eq!(app.remind.upcoming[0].text, "send the deck");
+
+    // ticking keeps the date but takes it off the list
+    app.apply(Action::ToggleCheck(a));
+    assert!(matches!(
+        app.store.block(a).unwrap().content,
+        BlockContent::ToDo {
+            checked: true,
+            due: Some(_),
+            ..
+        }
+    ));
+    app.check_reminders(at("2026-12-14 09:00"));
+    assert!(app.remind.upcoming.is_empty());
+
+    // and Clear takes the date away
+    app.apply(Action::SetDue(a, None));
+    assert!(matches!(
+        app.store.block(a).unwrap().content,
+        BlockContent::ToDo { due: None, .. }
+    ));
+}
+
+#[test]
+fn reminders_go_out_once_each() {
+    let mut app = app();
+    to_do_due(&mut app, "call Ishan", at("2026-12-15 17:00"));
+    assert!(app.check_reminders(at("2026-12-15 16:00")).is_empty());
+    let heads_up = app.check_reminders(at("2026-12-15 16:52"));
+    assert_eq!(heads_up.len(), 1);
+    assert_eq!(heads_up[0].kind, quillo_core::ReminderKind::HeadsUp);
+    assert!(app.check_reminders(at("2026-12-15 16:55")).is_empty());
+    let due = app.check_reminders(at("2026-12-15 17:00"));
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].kind, quillo_core::ReminderKind::Due);
+    // with repeats off, that is all
+    app.remind.repeat = false;
+    assert!(app.check_reminders(at("2026-12-15 17:30")).is_empty());
+}
+
+#[test]
+fn a_due_to_do_repeats_every_minute_until_dealt_with() {
+    use quillo_core::ReminderKind::{Due, Repeat};
+    let mut app = app();
+    let a = to_do_due(&mut app, "call Ishan", at("2026-12-15 17:00"));
+    let kinds = |r: Vec<Reminder>| r.iter().map(|r| r.kind).collect::<Vec<_>>();
+    let sec = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap();
+    assert_eq!(
+        kinds(app.check_reminders(at("2026-12-15 17:00"))),
+        vec![Due]
+    );
+    assert!(app.check_reminders(sec("2026-12-15 17:00:30")).is_empty());
+    assert_eq!(
+        kinds(app.check_reminders(at("2026-12-15 17:01"))),
+        vec![Repeat]
+    );
+    assert!(app.check_reminders(sec("2026-12-15 17:01:45")).is_empty());
+    assert_eq!(
+        kinds(app.check_reminders(at("2026-12-15 17:02"))),
+        vec![Repeat]
+    );
+
+    // Snooze: quiet for 10 minutes, then back
+    let items = app.remind.upcoming.clone();
+    app.handle_act(Act::Snooze, &items, at("2026-12-15 17:02"));
+    assert!(app.check_reminders(at("2026-12-15 17:11")).is_empty());
+    assert_eq!(
+        kinds(app.check_reminders(at("2026-12-15 17:12"))),
+        vec![Repeat]
+    );
+
+    // Open: stops the repeats and shows the to-do
+    app.new_page(None);
+    let page = app.remind.upcoming[0].page_id;
+    let items = app.remind.upcoming.clone();
+    app.handle_act(Act::Open, &items, at("2026-12-15 17:12"));
+    assert_eq!(app.current, Some(page));
+    assert_eq!(app.focus.map(|f| f.0), Some(a));
+    assert!(app.check_reminders(at("2026-12-15 17:30")).is_empty());
+    // but it still shows as due
+    assert_eq!(app.remind.upcoming.len(), 1);
+}
+
+#[test]
+fn done_on_a_notification_ticks_the_to_do() {
+    let mut app = app();
+    let a = to_do_due(&mut app, "pay rent", at("2026-12-15 17:00"));
+    app.check_reminders(at("2026-12-15 17:00"));
+    // from another page, so the to-do isn't on screen
+    app.new_page(None);
+    let items = app.remind.upcoming.clone();
+    app.handle_act(Act::Done, &items, at("2026-12-15 17:00"));
+    assert!(matches!(
+        app.store.block(a).unwrap().content,
+        BlockContent::ToDo {
+            checked: true,
+            due: Some(_),
+            ..
+        }
+    ));
+    assert!(app.check_reminders(at("2026-12-15 17:05")).is_empty());
+    assert!(app.remind.upcoming.is_empty());
+}
+
+#[test]
+fn snooze_and_stop_from_the_window() {
+    let mut app = app();
+    let a = to_do_due(&mut app, "review PR", at("2026-12-15 17:00"));
+    app.check_reminders(at("2026-12-15 17:00"));
+    app.apply(Action::StopDue(a));
+    assert!(
+        app.store
+            .repeat_state(a, at("2026-12-15 17:00"))
+            .unwrap()
+            .stopped
+    );
+    app.apply(Action::SnoozeDue(a));
+    assert!(
+        app.store
+            .repeat_state(a, at("2026-12-15 17:00"))
+            .unwrap()
+            .quiet_until
+            .is_some()
+    );
+}
+
+#[test]
+fn reminders_can_be_turned_off() {
+    let mut app = app();
+    to_do_due(&mut app, "pay rent", at("2026-12-15 17:00"));
+    app.remind.enabled = false;
+    assert!(app.check_reminders(at("2026-12-15 17:00")).is_empty());
+    // the list still shows what is coming
+    assert_eq!(app.remind.upcoming.len(), 1);
+    // turned back on, the missed one still comes once
+    app.remind.enabled = true;
+    assert_eq!(app.check_reminders(at("2026-12-15 17:01")).len(), 1);
+}
+
+#[test]
+fn moving_the_date_reminds_again() {
+    let mut app = app();
+    let a = to_do_due(&mut app, "review PR", at("2026-12-15 17:00"));
+    assert_eq!(app.check_reminders(at("2026-12-15 17:00")).len(), 1);
+    app.apply(Action::SetDue(a, Some(at("2026-12-16 10:00"))));
+    assert!(app.check_reminders(at("2026-12-15 17:05")).is_empty());
+    assert_eq!(app.check_reminders(at("2026-12-16 10:00")).len(), 1);
+}
+
+#[test]
+fn typed_dates_become_actions() {
+    let id = quillo_core::new_id();
+    let now = at("2026-12-14 12:00");
+    assert!(matches!(
+        reminders::due_action(id, "tomorrow 9am", now),
+        Some(Action::SetDue(_, Some(d))) if d == at("2026-12-15 09:00")
+    ));
+    assert!(matches!(
+        reminders::due_action(id, "  ", now),
+        Some(Action::SetDue(_, None))
+    ));
+    assert!(reminders::due_action(id, "whenever", now).is_none());
+}
+
+#[test]
+fn the_window_hands_reminders_to_the_notifier() {
+    use std::sync::{Arc, Mutex};
+    let mut app = app();
+    let shown: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let log = shown.clone();
+    let cfg = crate::remind::ai::AiConfig {
+        mode: crate::remind::ai::Mode::Off,
+        ..crate::remind::ai::AiConfig::from_env()
+    };
+    app.remind.notifier = Some(crate::remind::Notifier::start(
+        cfg,
+        Box::new(move |note: crate::remind::Note, _on_act| {
+            log.lock().unwrap().push((note.title, note.body));
+            Ok(())
+        }),
+    ));
+    to_do_due(&mut app, "send the invoice", at("2026-12-15 17:00"));
+    app.check_reminders(at("2026-12-15 17:00"));
+    for _ in 0..200 {
+        if !shown.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let shown = shown.lock().unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].0, "Due now");
+    assert!(shown[0].1.contains("send the invoice"), "{:?}", shown[0]);
+}
+
+#[test]
+fn due_chip_and_upcoming_list_draw() {
+    let mut app = app();
+    let page = app.current.unwrap();
+    to_do_due(
+        &mut app,
+        "draw me",
+        reminders::now() + chrono::Duration::hours(3),
+    );
+    app.check_reminders(reminders::now());
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    // clicking the list opens the page
+    app.new_page(None);
+    assert_ne!(app.current, Some(page));
+    app.check_reminders(reminders::now());
+    assert_eq!(app.remind.upcoming[0].page_id, page);
 }

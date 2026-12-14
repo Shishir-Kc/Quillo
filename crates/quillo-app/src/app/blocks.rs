@@ -29,6 +29,14 @@ pub(crate) enum Action {
     /// Add a first block inside an empty toggle.
     AddChild(Id),
     Delete(Id),
+    /// Set or clear a to-do's due date.
+    SetDue(Id, Option<chrono::NaiveDateTime>),
+    /// Quiet a due to-do's reminders for a while.
+    SnoozeDue(Id),
+    /// Stop a due to-do's repeating reminders.
+    StopDue(Id),
+    /// Fill the blank page from the template with this key.
+    UseTemplate(&'static str),
     /// A click in the empty space under the last block.
     ClickBelow,
     OpenPage(Id),
@@ -42,6 +50,8 @@ pub(crate) fn char_to_byte(s: &str, chars: usize) -> usize {
 
 impl Quillo {
     pub(crate) fn apply(&mut self, action: Action) {
+        // Any edit may add, tick or remove a to-do with a due date.
+        self.remind.dirty = true;
         match action {
             Action::Edited(id, text) => self.edit_text(id, &text),
             Action::Enter(id, at) => self.enter(id, at),
@@ -68,6 +78,10 @@ impl Quillo {
             Action::Delete(id) => self.delete_block(id),
             Action::ClickBelow => self.click_below(),
             Action::OpenPage(id) => self.open_page(id),
+            Action::UseTemplate(key) => self.use_template_here(key),
+            Action::SetDue(id, due) => self.set_due(id, due),
+            Action::SnoozeDue(id) => self.quiet_due(id, false),
+            Action::StopDue(id) => self.quiet_due(id, true),
         }
     }
 
@@ -105,7 +119,7 @@ impl Quillo {
     }
 
     /// Write a block's content and update the copy we draw from.
-    fn save_content(&mut self, id: Id, content: BlockContent) -> bool {
+    pub(super) fn save_content(&mut self, id: Id, content: BlockContent) -> bool {
         let r = self.store.update_block(id, content);
         let Some(saved) = self.ok(r) else {
             return false;
@@ -316,12 +330,13 @@ impl Quillo {
         let Some(b) = self.block(id).cloned() else {
             return;
         };
-        if let BlockContent::ToDo { text, checked } = b.content {
+        if let BlockContent::ToDo { text, checked, due } = b.content {
             self.save_content(
                 id,
                 BlockContent::ToDo {
                     text,
                     checked: !checked,
+                    due,
                 },
             );
         }

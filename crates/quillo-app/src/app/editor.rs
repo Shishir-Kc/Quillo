@@ -26,6 +26,8 @@ const INDENT_W: f32 = 26.0;
 const MARK_W: f32 = 26.0;
 /// The two hover handles left of a block.
 const HANDLE: f32 = 22.0;
+/// Room for a to-do's due date at the end of its row.
+const DUE_W: f32 = 118.0;
 
 fn block_id(id: quillo_core::Id) -> egui::Id {
     egui::Id::unique(("quillo-block", id))
@@ -153,15 +155,15 @@ impl Quillo {
                 let subpages: Vec<_> = self
                     .children_of(Some(page_id))
                     .into_iter()
-                    .map(|s| (s.id, s.title.clone(), s.icon.clone()))
+                    .map(|s| (s.id, s.title.clone()))
                     .collect();
                 if !subpages.is_empty() {
                     ui.add_space(12.0);
                 }
-                for (id, title, emoji) in subpages {
+                for (id, title) in subpages {
                     ui.horizontal(|ui| {
                         ui.add_space(pad);
-                        let mark = emoji.unwrap_or_else(|| icon::FILE.to_string());
+                        let mark = icon::FILE;
                         let name = if title.is_empty() {
                             "Untitled".into()
                         } else {
@@ -179,6 +181,37 @@ impl Quillo {
                             actions.push(TitleOrBlock::Block(Action::OpenPage(id)));
                         }
                     });
+                }
+
+                // a blank page offers templates
+                if self.page_is_blank() {
+                    ui.add_space(18.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        ui.label(
+                            egui::RichText::new("Start with a template")
+                                .size(14.0)
+                                .color(p.muted),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    for t in self.templates() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(pad);
+                            let text = egui::RichText::new(format!("{}  {}", icon::FILES, t.name))
+                                .size(TEXT_SIZE)
+                                .color(p.text);
+                            if ui
+                                .add(egui::Button::new(text).frame(false))
+                                .on_hover_text(t.description)
+                                .clicked()
+                            {
+                                actions.push(TitleOrBlock::Block(Action::UseTemplate(t.key)));
+                            }
+                            ui.label(egui::RichText::new(t.description).size(13.0).color(p.muted));
+                        });
+                        ui.add_space(4.0);
+                    }
                 }
 
                 // the space below: a click starts a new line at the end
@@ -337,6 +370,15 @@ impl Quillo {
                         }
                         _ => "",
                     };
+                    let due = match content {
+                        BlockContent::ToDo { due, .. } => Some(*due),
+                        _ => None,
+                    };
+                    let field_w = if due.is_some() {
+                        text_w - DUE_W
+                    } else {
+                        text_w
+                    };
                     out = Some(self.text_field(
                         ui,
                         block.id,
@@ -344,9 +386,13 @@ impl Quillo {
                         family.clone(),
                         color,
                         checked,
-                        text_w,
+                        field_w,
                         hint,
                     ));
+                    if let Some(due) = due {
+                        let show = self.hovered == Some(block.id) || ui.memory(|m| m.has_focus(id));
+                        due_chip(ui, p, block.id, due, checked, show, &mut push);
+                    }
                 }
             }
             (handles, mark_rect, out)
@@ -645,4 +691,121 @@ impl Quillo {
 enum TitleOrBlock {
     Title,
     Block(Action),
+}
+
+/// A to-do's due date at the end of its row: "today 17:00" (red once it has
+/// passed), or a faint clock on hover when it has none. Clicking it opens a
+/// box where a date is typed in plain words ("tomorrow 9am", "fri", "in 2h").
+fn due_chip(
+    ui: &mut egui::Ui,
+    p: &crate::theme::Palette,
+    block: quillo_core::Id,
+    due: Option<chrono::NaiveDateTime>,
+    checked: bool,
+    show: bool,
+    push: &mut impl FnMut(Action),
+) {
+    let now = super::reminders::now();
+    let chip_id = egui::Id::unique(("quillo-due", block));
+    let open = egui::Popup::is_id_open(ui.ctx(), chip_id.with("popup"));
+    ui.add_space(8.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(DUE_W - 8.0, 26.0), Sense::click());
+    let resp = resp.on_hover_text("Due date and reminder");
+    let (text, color) = match due {
+        Some(d) => {
+            let late = d < now && !checked;
+            let c = if checked {
+                p.muted
+            } else if late {
+                p.task[0]
+            } else {
+                p.link
+            };
+            (
+                format!("{} {}", icon::CLOCK, quillo_core::due::format_due(d, now)),
+                c,
+            )
+        }
+        None if show || open || resp.hovered() => (format!("{} Due", icon::CLOCK), p.muted),
+        None => (String::new(), p.muted),
+    };
+    if !text.is_empty() {
+        if resp.hovered() || open {
+            ui.painter().rect_filled(rect, 4.0, p.surface);
+        }
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text, FontId::proportional(12.5), color);
+        let pos = egui::pos2(rect.left() + 6.0, rect.center().y - galley.size().y / 2.0);
+        ui.painter().with_clip_rect(rect).galley(pos, galley, color);
+    }
+    if resp.clicked() {
+        // start the box with the date that is set, in a form it reads back
+        let start = due
+            .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default();
+        ui.data_mut(|m| m.insert_temp(chip_id.with("typed"), start));
+    }
+    egui::Popup::from_toggle_button_response(&resp)
+        .id(chip_id.with("popup"))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(240.0);
+            let mut typed: String = ui
+                .data(|m| m.get_temp(chip_id.with("typed")))
+                .unwrap_or_default();
+            ui.label(egui::RichText::new("Due").color(p.muted).size(12.0));
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut typed)
+                    .hint_text("tomorrow 9am, fri 5pm, in 2h")
+                    .desired_width(f32::INFINITY),
+            );
+            if field.changed() {
+                ui.data_mut(|m| m.insert_temp(chip_id.with("typed"), typed.clone()));
+            }
+            if !field.has_focus() && typed.is_empty() && due.is_none() {
+                field.request_focus();
+            }
+            let parsed = quillo_core::due::parse_due(&typed, now);
+            let preview = match (&parsed, typed.trim().is_empty()) {
+                (_, true) => "Type a day or a time".to_string(),
+                (Some(d), _) => quillo_core::due::format_due(*d, now),
+                (None, _) => "I can't read that date".to_string(),
+            };
+            ui.label(egui::RichText::new(preview).color(p.muted).size(12.0));
+            ui.add_space(4.0);
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.horizontal(|ui| {
+                let set = ui.add_enabled(parsed.is_some(), egui::Button::new("Set"));
+                if (set.clicked() || enter)
+                    && let Some(a) = super::reminders::due_action(block, &typed, now)
+                {
+                    push(a);
+                    ui.close();
+                }
+                if due.is_some() && ui.button("Clear").clicked() {
+                    push(Action::SetDue(block, None));
+                    ui.close();
+                }
+            });
+            // past due: quiet it without ticking it
+            if due.is_some_and(|d| d <= now) && !checked {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let snooze = format!("Snooze {} min", quillo_core::reminder::SNOOZE_MINUTES);
+                    if ui.button(snooze).clicked() {
+                        push(Action::SnoozeDue(block));
+                        ui.close();
+                    }
+                    if ui
+                        .button("Stop reminders")
+                        .on_hover_text("No more reminders for this date")
+                        .clicked()
+                    {
+                        push(Action::StopDue(block));
+                        ui.close();
+                    }
+                });
+            }
+        });
 }

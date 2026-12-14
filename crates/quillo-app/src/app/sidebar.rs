@@ -22,6 +22,8 @@ enum TreeAction {
     Open(Id),
     Toggle(Id),
     NewInside(Id),
+    /// New page from a template, inside a page or at the top level.
+    FromTemplate(Option<Id>, &'static str),
     Move(Id, Option<Id>),
     Delete(Id),
 }
@@ -41,6 +43,20 @@ impl Quillo {
                 if icon_button(ui, icon::NEW_PAGE, "New page (Ctrl+N)", false).clicked() {
                     self.new_page(None);
                 }
+                let tpl = icon_button(ui, icon::FILES, "New page from a template", false);
+                let mut chosen = None;
+                egui::Popup::menu(&tpl).show(|ui| {
+                    ui.set_min_width(200.0);
+                    for t in self.templates() {
+                        if ui.button(t.name).on_hover_text(t.description).clicked() {
+                            chosen = Some(t.key);
+                            ui.close();
+                        }
+                    }
+                });
+                if let Some(key) = chosen {
+                    self.new_from_template(None, key);
+                }
                 let any_open = !self.expanded.is_empty();
                 let (ic, tip) = if any_open {
                     (icon::COLLAPSE_ALL, "Collapse all")
@@ -56,6 +72,7 @@ impl Quillo {
                         self.expanded.extend(parents);
                     }
                 }
+                self.reminder_button(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(6.0);
                     if icon_button(ui, icon::SIDEBAR, "Hide sidebar (Ctrl+\\)", false).clicked() {
@@ -79,6 +96,17 @@ impl Quillo {
                     .inner_margin(Margin::symmetric(8, 0)),
             )
             .show(ui, |ui| self.db_row(ui));
+
+        if !self.remind.upcoming.is_empty() {
+            egui::Panel::bottom("upcoming")
+                .show_separator_line(true)
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.panel)
+                        .inner_margin(Margin::symmetric(8, 0)),
+                )
+                .show(ui, |ui| self.upcoming_list(ui));
+        }
 
         let mut acts = Vec::new();
         egui::ScrollArea::vertical()
@@ -122,6 +150,7 @@ impl Quillo {
                     }
                 }
                 TreeAction::NewInside(id) => self.new_page(Some(id)),
+                TreeAction::FromTemplate(parent, key) => self.new_from_template(parent, key),
                 TreeAction::Move(id, to) => self.move_page(id, to),
                 TreeAction::Delete(id) => self.pending_delete = Some(id),
             }
@@ -185,11 +214,11 @@ impl Quillo {
                     p.muted,
                 );
             }
-            let mark = page.icon.clone().unwrap_or_else(|| icon::FILE.to_string());
+            let mark = icon::FILE;
             painter.text(
                 egui::pos2(x0 + TEXT_X, cy),
                 egui::Align2::LEFT_CENTER,
-                &mark,
+                mark,
                 FontId::proportional(14.0),
                 p.muted,
             );
@@ -241,6 +270,14 @@ impl Quillo {
                 if ui.button("New page inside").clicked() {
                     acts.push(TreeAction::NewInside(page.id));
                 }
+                ui.menu_button("New from template inside", |ui| {
+                    for t in self.templates() {
+                        if ui.button(t.name).on_hover_text(t.description).clicked() {
+                            acts.push(TreeAction::FromTemplate(Some(page.id), t.key));
+                            ui.close();
+                        }
+                    }
+                });
                 if page.parent_id.is_some() && ui.button("Move to top level").clicked() {
                     acts.push(TreeAction::Move(page.id, None));
                 }

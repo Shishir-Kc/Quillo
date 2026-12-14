@@ -42,6 +42,104 @@ The first start makes a "Welcome to Quillo" page that shows the keys.
 | `Ctrl+Enter` in a code block | leave it (plain `Enter` is a new line in code) |
 | Hover a block | `+` adds a block below, the grip opens Turn into and Delete |
 
+### Templates
+
+Quillo leans toward getting work done, not only keeping notes, so it has
+templates: ready-made pages you fill in.
+
+- The second button at the top of the sidebar makes a new page from a template.
+- Right-click a page, then **New from template inside**, to put one under it.
+- Any blank page lists the templates under **Start with a template**.
+
+**Meeting notes** fills in today's date and the time, then gives you
+Attendees, Agenda, Notes, Decisions and Action items (as to-dos you can tick).
+
+Templates live in `crates/quillo-core/src/template.rs`. To add one, write a
+function that returns a `Template` and add it to `builtin()`; the menus pick it
+up by themselves. Quillo uses no emojis anywhere, so keep templates to plain
+text (a test checks this).
+
+### Reminders
+
+Any to-do can have a due date, and Quillo reminds you on your desktop.
+
+- Hover a to-do and click **Due** at the end of its line (or click the date
+  once it has one). Type the date in plain words and press Enter.
+- Quillo sends a desktop notification 10 minutes before, and another when it's
+  due. A to-do that came due while Quillo was closed is reminded the next time
+  it opens.
+- Once it's due, Quillo keeps reminding you **every minute** until you deal
+  with it. The notification has three buttons:
+  - **Open** brings Quillo up on that to-do and stops the repeats (it still
+    shows as overdue). Clicking the notification itself does the same.
+  - **Snooze 10 min** keeps it quiet for 10 minutes, then the repeats start
+    again.
+  - **Done** ticks the to-do (only offered when the notification is about one
+    to-do).
+- Ticking the to-do stops everything; moving the date starts again for the new
+  time. The to-do's due date box also has **Snooze 10 min** and **Stop
+  reminders** once it's past due.
+- The buttons work on Linux and the BSDs (any desktop that follows the
+  freedesktop notification spec). On Windows and macOS the notifications show
+  as text only, so use the due date box in the window instead.
+- **Upcoming**, at the bottom of the sidebar, lists the to-dos with dates,
+  soonest first. Click one to open its page.
+- The bell at the top of the sidebar turns reminders off and picks where their
+  wording comes from.
+
+The action items in **Meeting notes** are to-dos, so they take due dates too.
+
+Dates it understands (`crates/quillo-core/src/due.rs`):
+
+| Type | Means |
+|---|---|
+| `today`, `tonight` | today at 17:00, today at 20:00 |
+| `tomorrow`, `tmr` | tomorrow at 09:00 |
+| `fri`, `friday 5pm` | the next Friday (never today) |
+| `5pm`, `17:30` | today, or tomorrow if that time has passed |
+| `in 30m`, `in 2h`, `in 3 days`, `in 1 week` | from now |
+| `2026-12-30`, `2026-12-30 14:00` | that day (09:00 if no time) |
+
+#### Wording reminders with a model (optional)
+
+A reminder works with no model at all: it lists the to-dos, their pages and
+when they are due. If a model is there, Quillo asks it for one short, friendly
+line instead, and falls back to the plain text if the model is slow (60
+seconds) or fails. The every-minute repeats always use plain text, so no model
+is asked every minute. The bell menu shows which model is in use.
+
+The order, in the default mode:
+
+1. **Ollama** on this computer. Quillo asks `http://127.0.0.1:11434/api/tags`
+   for its models and uses the first one (or `QUILLO_OLLAMA_MODEL`). Nothing
+   leaves your computer.
+2. **OpenCode**, if the `opencode` command is installed. Quillo runs
+   `opencode run --agent plan "<prompt>"` in an empty folder. `plan` is
+   OpenCode's read-only agent, so it can't change files. OpenCode uses
+   whatever provider and model you set up in OpenCode, so Quillo never sees an
+   API key. Your to-do text goes to that provider.
+3. Neither: plain reminders.
+
+Why the `opencode` command and not OpenCode's hosted API: the hosted API
+(OpenCode Zen) needs its own API key, and its free models only work inside
+OpenCode's own apps. Running the command reuses the login you already have.
+
+Settings, all optional, read when Quillo starts:
+
+| Variable | Does |
+|---|---|
+| `QUILLO_REMINDERS=off` | start with reminders off |
+| `QUILLO_REPEAT=off` | start without the every-minute repeats |
+| `QUILLO_AI` | `auto` (default), `ollama`, `opencode` or `off` |
+| `OLLAMA_HOST` | Ollama's address, as Ollama itself reads it |
+| `QUILLO_OLLAMA_MODEL` | which Ollama model to use |
+| `QUILLO_OPENCODE_BIN` | path to `opencode`, if it isn't on your PATH |
+| `QUILLO_OPENCODE_MODEL` | passed to `opencode run --model`, like `anthropic/claude-sonnet-4-5` |
+
+Quillo stores no API keys and writes none to its files or logs.
+
+### Markdown shortcuts
+
 Start a line with these to change its kind (the same shortcuts as Notion):
 
 | Type | Becomes |
@@ -70,7 +168,7 @@ crates/
 
 ### quillo-core: the model
 
-- A **page** has an id, a title, an optional icon, an optional parent page
+- A **page** has an id, a title, an optional parent page
   (that is how nesting works), and a `position` among its sibling pages.
 - A **block** belongs to a page, may sit under another block
   (`parent_block_id`, which is how toggles and indented lists work), has a
@@ -98,8 +196,14 @@ crates/
 - Moves are checked: a page can't go inside itself or its own subpages, and a
   block can't go inside itself. Moving a block to another page takes its
   children with it.
-- The file's schema version is kept in SQLite's `user_version`; `migrate()` is
-  where future changes to the tables go.
+- The file's schema version is kept in SQLite's `user_version`; `migrate()`
+  upgrades older files. Version 2 added `reminders_sent`
+  (`schema_v2.sql`), which remembers each reminder that went out so it never
+  goes out twice.
+- Version 3 added `reminder_repeat` (`schema_v3.sql`): for each due to-do,
+  when it last reminded, when a snooze ends, and whether it was stopped.
+- A to-do's due date is part of its JSON (`"due": "2026-12-30T09:00:00"`), in
+  local time with no time zone, like a calendar's "9 AM".
 
 ### quillo-app: the window
 
@@ -115,6 +219,10 @@ every frame from that state.
   `Enter`, `Indent`, `TurnInto`); the actions run after drawing. That keeps
   Rust's borrow checker happy and makes the key logic testable without a window
   (`src/app/blocks.rs`).
+- Reminders run on a background thread (`src/remind/`), so a slow model never
+  freezes the window. Every 15 seconds the window asks the store what is due,
+  marks it sent, and hands it to that thread, which words it and shows the
+  desktop notification (`notify-rust`).
 - `src/theme.rs` is Notefy's theme file, so colors, fonts, spacing and icons
   match. Keep the two in step.
 

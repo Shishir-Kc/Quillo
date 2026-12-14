@@ -109,8 +109,8 @@ fn rename_and_icon() {
     let p = page(&mut s, "Old", None);
     assert_eq!(s.rename_page(p.id, "New").unwrap().title, "New");
     assert_eq!(
-        s.set_page_icon(p.id, Some("📚")).unwrap().icon.as_deref(),
-        Some("📚")
+        s.set_page_icon(p.id, Some("MOD")).unwrap().icon.as_deref(),
+        Some("MOD")
     );
     assert!(matches!(
         s.rename_page(new_id(), "x"),
@@ -368,4 +368,184 @@ fn delete_block_closes_gap_and_takes_children() {
     s.delete_block(a.id).unwrap();
     assert!(s.block(child.id).is_err());
     assert_eq!(texts(&s, p.id, None), ["b"]);
+}
+
+#[test]
+fn templates_fill_a_page_and_keep_a_typed_title() {
+    use quillo_core::template::{TemplateContext, meeting_notes};
+    let ctx = TemplateContext {
+        date: "2026-12-14".into(),
+        time: "09:30".into(),
+    };
+    let t = meeting_notes(&ctx);
+    let mut s = Store::in_memory().unwrap();
+
+    // a new page from the template gets its title and every block
+    let parent = s.create_page(NewPage::default()).unwrap();
+    let page = s.create_page_from_template(Some(parent.id), &t).unwrap();
+    assert_eq!(page.title, "Meeting notes 2026-12-14");
+    assert_eq!(page.parent_id, Some(parent.id));
+    let blocks = s.blocks(page.id).unwrap();
+    assert_eq!(blocks.len(), t.all_blocks().len());
+    assert_eq!(blocks[0].content.plain_text(), "Date: 2026-12-14");
+    assert_eq!(blocks.last().unwrap().content.kind(), "to_do");
+    let positions: Vec<i64> = blocks.iter().map(|b| b.position).collect();
+    assert_eq!(positions, (0..blocks.len() as i64).collect::<Vec<_>>());
+
+    // on a page with a typed title, the title stays and old blocks go
+    let mine = s
+        .create_page(NewPage {
+            title: "Standup".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    s.create_block(
+        BlockPlace::end_of(mine.id),
+        quillo_core::BlockKind::Paragraph.empty(),
+    )
+    .unwrap();
+    let after = s.apply_template(mine.id, &t).unwrap();
+    assert_eq!(after.title, "Standup");
+    assert_eq!(s.blocks(mine.id).unwrap().len(), t.all_blocks().len());
+}
+
+#[test]
+fn template_children_are_nested() {
+    use quillo_core::{BlockKind, Template, TemplateBlock};
+    let t = Template {
+        key: "test",
+        name: "Test",
+        description: "",
+        title: "T".into(),
+        blocks: vec![
+            TemplateBlock::text(BlockKind::Toggle, "More")
+                .with_children(vec![TemplateBlock::text(BlockKind::Paragraph, "inside")]),
+        ],
+    };
+    let mut s = Store::in_memory().unwrap();
+    let page = s.create_page_from_template(None, &t).unwrap();
+    let tree = s.block_tree(page.id).unwrap();
+    assert_eq!(tree.len(), 1);
+    assert_eq!(tree[0].children[0].block.content.plain_text(), "inside");
+}
+
+#[test]
+fn due_items_and_sent_reminders() {
+    use chrono::NaiveDate;
+    use quillo_core::ReminderKind;
+    let due = NaiveDate::from_ymd_opt(2026, 12, 14)
+        .unwrap()
+        .and_hms_opt(17, 0, 0)
+        .unwrap();
+    let mut s = store();
+    let p = page(&mut s, "Standup", None);
+    let todo = |text: &str, checked: bool, due| BlockContent::ToDo {
+        text: RichText::plain(text),
+        checked,
+        due,
+    };
+    let open = s
+        .create_block(
+            BlockPlace::end_of(p.id),
+            todo("Send the deck", false, Some(due)),
+        )
+        .unwrap();
+    s.create_block(
+        BlockPlace::end_of(p.id),
+        todo("done already", true, Some(due)),
+    )
+    .unwrap();
+    s.create_block(BlockPlace::end_of(p.id), todo("no date", false, None))
+        .unwrap();
+
+    let items = s.due_items().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].text, "Send the deck");
+    assert_eq!(items[0].page_title, "Standup");
+    assert_eq!(items[0].due, due);
+
+    assert!(!s.reminder_sent(open.id, due, ReminderKind::Due).unwrap());
+    s.mark_reminder_sent(open.id, due, ReminderKind::Due)
+        .unwrap();
+    s.mark_reminder_sent(open.id, due, ReminderKind::Due)
+        .unwrap(); // twice is fine
+    assert!(s.reminder_sent(open.id, due, ReminderKind::Due).unwrap());
+    assert!(
+        !s.reminder_sent(open.id, due, ReminderKind::HeadsUp)
+            .unwrap()
+    );
+    // a new due time is a new reminder
+    let later = due + chrono::Duration::hours(1);
+    assert!(!s.reminder_sent(open.id, later, ReminderKind::Due).unwrap());
+    // deleting the block forgets its reminders
+    s.delete_block(open.id).unwrap();
+    assert!(s.due_items().unwrap().is_empty());
+}
+
+#[test]
+fn version_1_files_are_upgraded() {
+    let dir = std::env::temp_dir().join(format!("quillo-v1-{}", quillo_core::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("old.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(include_str!("schema.sql")).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert!(s.due_items().unwrap().is_empty());
+    let v: i64 = s
+        .conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 3);
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn repeating_reminders_remember_snooze_and_stop() {
+    use chrono::NaiveDate;
+    use quillo_core::RepeatState;
+    let at = |h, m| {
+        NaiveDate::from_ymd_opt(2026, 12, 14)
+            .unwrap()
+            .and_hms_opt(h, m, 0)
+            .unwrap()
+    };
+    let mut s = store();
+    let p = page(&mut s, "Standup", None);
+    let b = s
+        .create_block(
+            BlockPlace::end_of(p.id),
+            BlockContent::ToDo {
+                text: RichText::plain("Send the deck"),
+                checked: false,
+                due: Some(at(17, 0)),
+            },
+        )
+        .unwrap();
+    let due = at(17, 0);
+    assert_eq!(s.repeat_state(b.id, due).unwrap(), RepeatState::default());
+    s.mark_reminded(b.id, due, at(17, 0)).unwrap();
+    s.mark_reminded(b.id, due, at(17, 1)).unwrap();
+    s.snooze_reminder(b.id, due, at(17, 11)).unwrap();
+    assert_eq!(
+        s.repeat_state(b.id, due).unwrap(),
+        RepeatState {
+            last_at: Some(at(17, 1)),
+            quiet_until: Some(at(17, 11)),
+            stopped: false
+        }
+    );
+    s.stop_repeating(b.id, due).unwrap();
+    assert!(s.repeat_state(b.id, due).unwrap().stopped);
+    // a new due time starts fresh
+    assert_eq!(
+        s.repeat_state(b.id, at(18, 0)).unwrap(),
+        RepeatState::default()
+    );
+    // and deleting the block takes its rows with it
+    s.delete_block(b.id).unwrap();
+    assert_eq!(s.repeat_state(b.id, due).unwrap(), RepeatState::default());
 }

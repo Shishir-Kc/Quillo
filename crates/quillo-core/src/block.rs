@@ -69,6 +69,10 @@ pub enum BlockContent {
         text: RichText,
         #[serde(default)]
         checked: bool,
+        /// When it is due, in the user's local time (wall clock, no zone).
+        /// Reminders fire at this time; `None` means no due date.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due: Option<chrono::NaiveDateTime>,
     },
     Toggle {
         #[serde(default)]
@@ -200,11 +204,18 @@ impl BlockContent {
             Self::Divider => RichText::default(),
         };
         let mut out = kind.with_text(text);
-        // keep the tick when going from to-do to to-do
-        if let (Self::ToDo { checked: was, .. }, BlockContent::ToDo { checked, .. }) =
-            (self, &mut out)
+        // keep the tick and the due date when going from to-do to to-do
+        if let (
+            Self::ToDo {
+                checked: was,
+                due: was_due,
+                ..
+            },
+            BlockContent::ToDo { checked, due, .. },
+        ) = (self, &mut out)
         {
             *checked = *was;
+            *due = *was_due;
         }
         out
     }
@@ -275,6 +286,7 @@ impl BlockKind {
             Self::ToDo => BlockContent::ToDo {
                 text,
                 checked: false,
+                due: None,
             },
             Self::Toggle => BlockContent::Toggle { text },
             Self::Quote => BlockContent::Quote { text },
@@ -388,6 +400,7 @@ mod tests {
         let c = BlockContent::ToDo {
             text: RichText::plain("Buy milk"),
             checked: true,
+            due: None,
         };
         let json = serde_json::to_string(&c).unwrap();
         assert_eq!(
@@ -492,6 +505,8 @@ mod tests {
         let todo = BlockContent::ToDo {
             text: RichText::plain("x"),
             checked: true,
+            due: chrono::NaiveDate::from_ymd_opt(2026, 12, 20)
+                .and_then(|d| d.and_hms_opt(17, 0, 0)),
         };
         let h = todo.turned_into(BlockKind::Heading2);
         assert_eq!(h.plain_text(), "x");

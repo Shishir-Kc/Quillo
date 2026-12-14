@@ -17,14 +17,15 @@ pub use error::{StoreError, StoreResult};
 
 use chrono::{DateTime, Utc};
 use quillo_core::{
-    Block, BlockContent, BlockNode, CoreError, Id, Page, PageDetail, new_id, page::validate_title,
+    Block, BlockContent, BlockNode, CoreError, DueItem, Id, Page, PageDetail, ReminderKind,
+    RepeatState, Template, TemplateBlock, new_id, page::validate_title,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use std::path::Path;
 
 /// The schema version this code writes. Bump it and add a step to
 /// `migrate` when the tables change.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 3;
 
 /// What to create a page with.
 #[derive(Debug, Clone, Default)]
@@ -98,6 +99,12 @@ impl Store {
         let tx = self.conn.transaction()?;
         if version < 1 {
             tx.execute_batch(include_str!("schema.sql"))?;
+        }
+        if version < 2 {
+            tx.execute_batch(include_str!("schema_v2.sql"))?;
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("schema_v3.sql"))?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -188,7 +195,7 @@ impl Store {
         self.page(id)
     }
 
-    /// Change or clear a page's icon (an emoji, say).
+    /// Change or clear a page's icon text.
     pub fn set_page_icon(&mut self, id: Id, icon: Option<&str>) -> StoreResult<Page> {
         let n = self.conn.execute(
             "UPDATE pages SET icon = ?2, updated_at = ?3 WHERE id = ?1",
@@ -259,36 +266,212 @@ impl Store {
     /// Add a block at `place`.
     pub fn create_block(&mut self, place: BlockPlace, content: BlockContent) -> StoreResult<Block> {
         let tx = self.conn.transaction()?;
-        check_block_parent(&tx, place, None)?;
-        let position = insert_slot_block(&tx, place, None)?;
-        let now = Utc::now();
-        let block = Block {
-            id: new_id(),
-            page_id: place.page_id,
-            parent_block_id: place.parent_block_id,
-            position,
-            content,
-            created_at: now,
-            updated_at: now,
-        };
-        tx.execute(
-            "INSERT INTO blocks
-               (id, page_id, parent_block_id, position, kind, content, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                block.id.to_string(),
-                block.page_id.to_string(),
-                block.parent_block_id.map(|p| p.to_string()),
-                block.position,
-                block.content.kind(),
-                to_json(&block.content),
-                ts(now),
-                ts(now),
-            ],
-        )?;
+        let block = insert_block(&tx, place, content)?;
         touch_page(&tx, place.page_id)?;
         tx.commit()?;
         Ok(block)
+    }
+
+    /// Fill a page from a template, all in one transaction: the page's blocks
+    /// are replaced by the template's, and an empty title takes the
+    /// template's title (a title you already typed is kept).
+    pub fn apply_template(&mut self, page_id: Id, template: &Template) -> StoreResult<Page> {
+        fn add(
+            tx: &Transaction,
+            page_id: Id,
+            parent: Option<Id>,
+            blocks: &[TemplateBlock],
+        ) -> StoreResult<()> {
+            for b in blocks {
+                let place = BlockPlace {
+                    page_id,
+                    parent_block_id: parent,
+                    position: None,
+                };
+                let block = insert_block(tx, place, b.content.clone())?;
+                add(tx, page_id, Some(block.id), &b.children)?;
+            }
+            Ok(())
+        }
+        validate_title(&template.title)?;
+        let tx = self.conn.transaction()?;
+        let page = get_page(&tx, page_id)?;
+        tx.execute(
+            "DELETE FROM blocks WHERE page_id = ?1",
+            [page_id.to_string()],
+        )?;
+        add(&tx, page_id, None, &template.blocks)?;
+        if page.title.trim().is_empty() {
+            tx.execute(
+                "UPDATE pages SET title = ?2 WHERE id = ?1",
+                params![page_id.to_string(), template.title],
+            )?;
+        }
+        touch_page(&tx, page_id)?;
+        tx.commit()?;
+        self.page(page_id)
+    }
+
+    /// Make a new page (see [`Store::create_page`]) already filled from a
+    /// template.
+    pub fn create_page_from_template(
+        &mut self,
+        parent_id: Option<Id>,
+        template: &Template,
+    ) -> StoreResult<Page> {
+        let page = self.create_page(NewPage {
+            parent_id,
+            ..Default::default()
+        })?;
+        self.apply_template(page.id, template)
+    }
+
+    // ------------------------------------------------------------- reminders
+
+    /// Every unticked to-do that has a due date, with its page's title.
+    pub fn due_items(&self) -> StoreResult<Vec<DueItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT b.id, b.page_id, p.title, b.content
+               FROM blocks b JOIN pages p ON p.id = b.page_id
+              WHERE b.kind = 'to_do'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, page_id, page_title, json) = row?;
+            let content: BlockContent = serde_json::from_str(&json)
+                .map_err(|e| StoreError::Corrupt(format!("block {id}: {e}")))?;
+            if let BlockContent::ToDo {
+                text,
+                checked: false,
+                due: Some(due),
+            } = content
+            {
+                out.push(DueItem {
+                    block_id: parse_id(&id)?,
+                    page_id: parse_id(&page_id)?,
+                    page_title,
+                    text: text.to_plain_string(),
+                    due,
+                });
+            }
+        }
+        out.sort_by_key(|i| i.due);
+        Ok(out)
+    }
+
+    /// Whether this reminder already went out.
+    pub fn reminder_sent(
+        &self,
+        block_id: Id,
+        due: chrono::NaiveDateTime,
+        kind: ReminderKind,
+    ) -> StoreResult<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM reminders_sent WHERE block_id = ?1 AND due = ?2 AND kind = ?3",
+            params![block_id.to_string(), due_key(due), kind.as_str()],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Remember that this reminder went out.
+    pub fn mark_reminder_sent(
+        &mut self,
+        block_id: Id,
+        due: chrono::NaiveDateTime,
+        kind: ReminderKind,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO reminders_sent (block_id, due, kind, sent_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                block_id.to_string(),
+                due_key(due),
+                kind.as_str(),
+                ts(Utc::now())
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Where this to-do's repeating reminder stands.
+    pub fn repeat_state(
+        &self,
+        block_id: Id,
+        due: chrono::NaiveDateTime,
+    ) -> StoreResult<RepeatState> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT last_at, quiet_until, stopped FROM reminder_repeat
+                  WHERE block_id = ?1 AND due = ?2",
+                params![block_id.to_string(), due_key(due)],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((last, quiet, stopped)) = row else {
+            return Ok(RepeatState::default());
+        };
+        Ok(RepeatState {
+            last_at: last.as_deref().map(parse_due_key).transpose()?,
+            quiet_until: quiet.as_deref().map(parse_due_key).transpose()?,
+            stopped,
+        })
+    }
+
+    /// Remember that this to-do just reminded (the due reminder or a repeat).
+    pub fn mark_reminded(
+        &mut self,
+        block_id: Id,
+        due: chrono::NaiveDateTime,
+        at: chrono::NaiveDateTime,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO reminder_repeat (block_id, due, last_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (block_id, due) DO UPDATE SET last_at = excluded.last_at",
+            params![block_id.to_string(), due_key(due), due_key(at)],
+        )?;
+        Ok(())
+    }
+
+    /// Keep this to-do quiet until `until`.
+    pub fn snooze_reminder(
+        &mut self,
+        block_id: Id,
+        due: chrono::NaiveDateTime,
+        until: chrono::NaiveDateTime,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO reminder_repeat (block_id, due, quiet_until) VALUES (?1, ?2, ?3)
+             ON CONFLICT (block_id, due) DO UPDATE SET quiet_until = excluded.quiet_until",
+            params![block_id.to_string(), due_key(due), due_key(until)],
+        )?;
+        Ok(())
+    }
+
+    /// No more repeats for this to-do at this due time. Moving the date
+    /// starts reminders again.
+    pub fn stop_repeating(&mut self, block_id: Id, due: chrono::NaiveDateTime) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO reminder_repeat (block_id, due, stopped) VALUES (?1, ?2, 1)
+             ON CONFLICT (block_id, due) DO UPDATE SET stopped = 1",
+            params![block_id.to_string(), due_key(due)],
+        )?;
+        Ok(())
     }
 
     /// One block by id.
@@ -402,6 +585,48 @@ impl Store {
 
 const PAGE_COLS: &str = "id, parent_id, title, icon, position, created_at, updated_at";
 const BLOCK_COLS: &str = "id, page_id, parent_block_id, position, content, created_at, updated_at";
+
+/// Insert one block at `place` (checked like any other block) and return it.
+fn insert_block(tx: &Transaction, place: BlockPlace, content: BlockContent) -> StoreResult<Block> {
+    check_block_parent(tx, place, None)?;
+    let position = insert_slot_block(tx, place, None)?;
+    let now = Utc::now();
+    let block = Block {
+        id: new_id(),
+        page_id: place.page_id,
+        parent_block_id: place.parent_block_id,
+        position,
+        content,
+        created_at: now,
+        updated_at: now,
+    };
+    tx.execute(
+        "INSERT INTO blocks
+           (id, page_id, parent_block_id, position, kind, content, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            block.id.to_string(),
+            block.page_id.to_string(),
+            block.parent_block_id.map(|p| p.to_string()),
+            block.position,
+            block.content.kind(),
+            to_json(&block.content),
+            ts(now),
+            ts(now),
+        ],
+    )?;
+    Ok(block)
+}
+
+/// How a due time is written in `reminders_sent`.
+fn parse_due_key(s: &str) -> StoreResult<chrono::NaiveDateTime> {
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+        .map_err(|e| StoreError::Corrupt(format!("reminder time {s}: {e}")))
+}
+
+fn due_key(due: chrono::NaiveDateTime) -> String {
+    due.format("%Y-%m-%dT%H:%M:%S").to_string()
+}
 
 fn not_found(what: &'static str, id: Id) -> StoreError {
     StoreError::NotFound { what, id }

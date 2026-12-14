@@ -7,7 +7,6 @@ use quillo_store::{BlockPlace, NewPage, Store, StoreResult};
 pub(crate) fn create(store: &mut Store) -> StoreResult<()> {
     let welcome = store.create_page(NewPage {
         title: "Welcome to Quillo".into(),
-        icon: Some("👋".into()),
         ..Default::default()
     })?;
     let at = BlockPlace::end_of(welcome.id);
@@ -50,6 +49,18 @@ pub(crate) fn create(store: &mut Store) -> StoreResult<()> {
         store,
         BlockKind::Paragraph,
         "Pages nest inside pages. Drag a page onto another in the sidebar, or press Ctrl+Shift+N for a page inside this one.",
+    )?;
+    add(store, BlockKind::Heading2, "Templates")?;
+    add(
+        store,
+        BlockKind::Paragraph,
+        "Start meeting notes and other ready-made pages from the template button at the top of the sidebar, or pick one on any blank page.",
+    )?;
+    add(store, BlockKind::Heading2, "Reminders")?;
+    add(
+        store,
+        BlockKind::Paragraph,
+        "Give a to-do a due date with the clock at the end of its line: type tomorrow 9am, fri 5pm or in 2h. Quillo reminds you 10 minutes before and when it's due. The bell at the top of the sidebar turns reminders off or picks a model to word them.",
     )?;
     store.create_block(
         at,
