@@ -353,10 +353,12 @@ impl Quillo {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
-        let (new_top, new_sub, sidebar) = ctx.input_mut(|i| {
+        // Ctrl+Shift+N is checked first: egui's Ctrl+N match ignores an extra
+        // Shift, so checking Ctrl+N first would swallow Ctrl+Shift+N.
+        let (new_sub, new_top, sidebar) = ctx.input_mut(|i| {
             (
-                i.consume_key(Modifiers::COMMAND, Key::N),
                 i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::N),
+                i.consume_key(Modifiers::COMMAND, Key::N),
                 i.consume_key(Modifiers::COMMAND, Key::Backslash),
             )
         });

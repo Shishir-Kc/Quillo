@@ -260,3 +260,26 @@ fn every_kind_draws_and_typing_reaches_the_block() {
     frame(&mut app, &ctx, vec![Event::Text("- ".into())]);
     assert_eq!(shape(&app)[1].1, "bulleted_list_item");
 }
+
+#[test]
+fn ctrl_shift_n_makes_a_page_inside_the_open_one() {
+    let mut app = app();
+    let parent = app.current.unwrap();
+    let ctx = egui::Context::default();
+    let ctrl_shift_n = Event::Key {
+        key: Key::N,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+    };
+    let input = RawInput {
+        events: vec![ctrl_shift_n],
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| app.shortcuts(ui.ctx()));
+    out.textures_delta.clear();
+    let child = app.current.unwrap();
+    assert_ne!(child, parent);
+    assert_eq!(app.page(child).unwrap().parent_id, Some(parent));
+}
