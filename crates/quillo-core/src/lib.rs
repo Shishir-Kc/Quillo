@@ -27,7 +27,7 @@ pub mod template;
 pub use block::{Block, BlockContent, BlockKind, BlockNode, CodeLanguage, HeadingLevel};
 pub use error::{CoreError, Result};
 pub use page::{Page, PageDetail};
-pub use reminder::{DueItem, Reminder, ReminderKind};
+pub use reminder::{DueItem, Reminder, ReminderKind, RepeatState};
 pub use rich_text::{Annotations, RichText, TextSpan};
 pub use template::{Template, TemplateBlock, TemplateContext};
 

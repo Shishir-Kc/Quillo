@@ -31,6 +31,10 @@ pub(crate) enum Action {
     Delete(Id),
     /// Set or clear a to-do's due date.
     SetDue(Id, Option<chrono::NaiveDateTime>),
+    /// Quiet a due to-do's reminders for a while.
+    SnoozeDue(Id),
+    /// Stop a due to-do's repeating reminders.
+    StopDue(Id),
     /// Fill the blank page from the template with this key.
     UseTemplate(&'static str),
     /// A click in the empty space under the last block.
@@ -76,6 +80,8 @@ impl Quillo {
             Action::OpenPage(id) => self.open_page(id),
             Action::UseTemplate(key) => self.use_template_here(key),
             Action::SetDue(id, due) => self.set_due(id, due),
+            Action::SnoozeDue(id) => self.quiet_due(id, false),
+            Action::StopDue(id) => self.quiet_due(id, true),
         }
     }
 

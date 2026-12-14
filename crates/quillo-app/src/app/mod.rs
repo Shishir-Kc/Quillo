@@ -117,7 +117,7 @@ impl Quillo {
                 app
             }
         };
-        app.start_reminders();
+        app.start_reminders(&cc.egui_ctx);
         app
     }
 

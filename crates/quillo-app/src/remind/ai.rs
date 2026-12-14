@@ -290,6 +290,7 @@ pub fn prompt(reminders: &[Reminder], now: chrono::NaiveDateTime) -> String {
             ReminderKind::HeadsUp => "due soon",
             ReminderKind::Due if r.item.due < now => "overdue",
             ReminderKind::Due => "due now",
+            ReminderKind::Repeat => "still not done",
         };
         let text = if r.item.text.trim().is_empty() {
             "(no text)"

@@ -3,7 +3,9 @@
 
 use super::blocks::Action;
 use super::*;
+use crate::remind::Act;
 use eframe::egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, vec2};
+use quillo_core::Reminder;
 use quillo_core::{BlockKind, RichText};
 use quillo_store::BlockPlace;
 
@@ -389,7 +391,95 @@ fn reminders_go_out_once_each() {
     let due = app.check_reminders(at("2026-12-15 17:00"));
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].kind, quillo_core::ReminderKind::Due);
+    // with repeats off, that is all
+    app.remind.repeat = false;
     assert!(app.check_reminders(at("2026-12-15 17:30")).is_empty());
+}
+
+#[test]
+fn a_due_to_do_repeats_every_minute_until_dealt_with() {
+    use quillo_core::ReminderKind::{Due, Repeat};
+    let mut app = app();
+    let a = to_do_due(&mut app, "call Ishan", at("2026-12-15 17:00"));
+    let kinds = |r: Vec<Reminder>| r.iter().map(|r| r.kind).collect::<Vec<_>>();
+    let sec = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap();
+    assert_eq!(
+        kinds(app.check_reminders(at("2026-12-15 17:00"))),
+        vec![Due]
+    );
+    assert!(app.check_reminders(sec("2026-12-15 17:00:30")).is_empty());
+    assert_eq!(
+        kinds(app.check_reminders(at("2026-12-15 17:01"))),
+        vec![Repeat]
+    );
+    assert!(app.check_reminders(sec("2026-12-15 17:01:45")).is_empty());
+    assert_eq!(
+        kinds(app.check_reminders(at("2026-12-15 17:02"))),
+        vec![Repeat]
+    );
+
+    // Snooze: quiet for 10 minutes, then back
+    let items = app.remind.upcoming.clone();
+    app.handle_act(Act::Snooze, &items, at("2026-12-15 17:02"));
+    assert!(app.check_reminders(at("2026-12-15 17:11")).is_empty());
+    assert_eq!(
+        kinds(app.check_reminders(at("2026-12-15 17:12"))),
+        vec![Repeat]
+    );
+
+    // Open: stops the repeats and shows the to-do
+    app.new_page(None);
+    let page = app.remind.upcoming[0].page_id;
+    let items = app.remind.upcoming.clone();
+    app.handle_act(Act::Open, &items, at("2026-12-15 17:12"));
+    assert_eq!(app.current, Some(page));
+    assert_eq!(app.focus.map(|f| f.0), Some(a));
+    assert!(app.check_reminders(at("2026-12-15 17:30")).is_empty());
+    // but it still shows as due
+    assert_eq!(app.remind.upcoming.len(), 1);
+}
+
+#[test]
+fn done_on_a_notification_ticks_the_to_do() {
+    let mut app = app();
+    let a = to_do_due(&mut app, "pay rent", at("2026-12-15 17:00"));
+    app.check_reminders(at("2026-12-15 17:00"));
+    // from another page, so the to-do isn't on screen
+    app.new_page(None);
+    let items = app.remind.upcoming.clone();
+    app.handle_act(Act::Done, &items, at("2026-12-15 17:00"));
+    assert!(matches!(
+        app.store.block(a).unwrap().content,
+        BlockContent::ToDo {
+            checked: true,
+            due: Some(_),
+            ..
+        }
+    ));
+    assert!(app.check_reminders(at("2026-12-15 17:05")).is_empty());
+    assert!(app.remind.upcoming.is_empty());
+}
+
+#[test]
+fn snooze_and_stop_from_the_window() {
+    let mut app = app();
+    let a = to_do_due(&mut app, "review PR", at("2026-12-15 17:00"));
+    app.check_reminders(at("2026-12-15 17:00"));
+    app.apply(Action::StopDue(a));
+    assert!(
+        app.store
+            .repeat_state(a, at("2026-12-15 17:00"))
+            .unwrap()
+            .stopped
+    );
+    app.apply(Action::SnoozeDue(a));
+    assert!(
+        app.store
+            .repeat_state(a, at("2026-12-15 17:00"))
+            .unwrap()
+            .quiet_until
+            .is_some()
+    );
 }
 
 #[test]
@@ -442,8 +532,8 @@ fn the_window_hands_reminders_to_the_notifier() {
     };
     app.remind.notifier = Some(crate::remind::Notifier::start(
         cfg,
-        Box::new(move |t: &str, b: &str| {
-            log.lock().unwrap().push((t.into(), b.into()));
+        Box::new(move |note: crate::remind::Note, _on_act| {
+            log.lock().unwrap().push((note.title, note.body));
             Ok(())
         }),
     ));

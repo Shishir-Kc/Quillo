@@ -3,13 +3,21 @@
 //! This is pure logic. The store lists the to-dos that have due dates and
 //! remembers which reminders went out; the app asks [`due_reminders`] what to
 //! send, sends it, and marks it sent. Because "sent" is remembered, closing
-//! and reopening Quillo never repeats a reminder.
+//! and reopening Quillo never repeats a reminder by mistake.
+//!
+//! Once a to-do is due, [`repeat_reminders`] keeps reminding every
+//! [`REPEAT_MINUTES`] until it is ticked, snoozed or opened from a
+//! notification.
 
 use crate::Id;
 use chrono::{Duration, NaiveDateTime};
 
 /// A heads-up goes out this many minutes before a to-do is due.
 pub const HEADS_UP_MINUTES: i64 = 10;
+/// After the due reminder, remind again this often until it is dealt with.
+pub const REPEAT_MINUTES: i64 = 1;
+/// Snooze keeps a to-do quiet for this long.
+pub const SNOOZE_MINUTES: i64 = 10;
 
 /// An unticked to-do with a due date, and the page it is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +34,8 @@ pub struct DueItem {
 pub enum ReminderKind {
     HeadsUp,
     Due,
+    /// Still due: the reminder that repeats until it is dealt with.
+    Repeat,
 }
 
 impl ReminderKind {
@@ -34,6 +44,7 @@ impl ReminderKind {
         match self {
             ReminderKind::HeadsUp => "heads_up",
             ReminderKind::Due => "due",
+            ReminderKind::Repeat => "repeat",
         }
     }
 }
@@ -77,6 +88,54 @@ pub fn due_reminders(
     out
 }
 
+/// Where a due to-do's repeating reminder stands.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RepeatState {
+    /// When it last reminded (the due reminder counts).
+    pub last_at: Option<NaiveDateTime>,
+    /// Snoozed until then.
+    pub quiet_until: Option<NaiveDateTime>,
+    /// Opened from a notification, or stopped by hand: no more repeats.
+    pub stopped: bool,
+}
+
+/// The repeating reminders to send now, for to-dos that are past due, whose
+/// due reminder went out (`due_sent`), and that were not stopped. Each comes
+/// [`REPEAT_MINUTES`] after the last reminder, or when a snooze ends. Leave
+/// out anything in `already` (this round's reminders), so a to-do never gets
+/// two notifications at once.
+pub fn repeat_reminders(
+    items: &[DueItem],
+    now: NaiveDateTime,
+    already: &[Reminder],
+    due_sent: impl Fn(Id, NaiveDateTime) -> bool,
+    state: impl Fn(Id, NaiveDateTime) -> RepeatState,
+) -> Vec<Reminder> {
+    let mut out: Vec<Reminder> = items
+        .iter()
+        .filter(|item| {
+            if item.due > now
+                || already.iter().any(|r| r.item.block_id == item.block_id)
+                || !due_sent(item.block_id, item.due)
+            {
+                return false;
+            }
+            let st = state(item.block_id, item.due);
+            if st.stopped || st.quiet_until.is_some_and(|q| q > now) {
+                return false;
+            }
+            st.last_at
+                .is_none_or(|last| now - last >= Duration::minutes(REPEAT_MINUTES))
+        })
+        .map(|item| Reminder {
+            item: item.clone(),
+            kind: ReminderKind::Repeat,
+        })
+        .collect();
+    out.sort_by_key(|r| r.item.due);
+    out
+}
+
 /// The to-dos coming up, for the Upcoming list: overdue first, then by time.
 pub fn upcoming(items: &[DueItem]) -> Vec<DueItem> {
     let mut out = items.to_vec();
@@ -105,13 +164,20 @@ pub fn plain_message(reminders: &[Reminder], now: NaiveDateTime) -> (String, Str
             let title = match one.kind {
                 ReminderKind::Due if one.item.due + Duration::minutes(1) < now => "Overdue",
                 ReminderKind::Due => "Due now",
+                ReminderKind::Repeat => "Still due",
                 ReminderKind::HeadsUp => "Coming up",
             };
             (title.to_string(), line(one))
         }
         many => {
-            let due = many.iter().filter(|r| r.kind == ReminderKind::Due).count();
-            let title = if due == many.len() {
+            let due = many
+                .iter()
+                .filter(|r| r.kind != ReminderKind::HeadsUp)
+                .count();
+            let still = many.iter().all(|r| r.kind == ReminderKind::Repeat);
+            let title = if still {
+                format!("{} to-dos are still due", many.len())
+            } else if due == many.len() {
                 format!("{} to-dos are due", many.len())
             } else {
                 format!("{} to-dos need you soon", many.len())
@@ -193,6 +259,51 @@ mod tests {
         let r = due_reminders(&items, t(10, 5), sent);
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].kind, ReminderKind::Due);
+    }
+
+    #[test]
+    fn repeats_every_minute_until_dealt_with() {
+        let todo = item("pay rent", t(10, 0));
+        let items = vec![todo.clone()];
+        let sent = |_: Id, _: NaiveDateTime| true;
+        let st = |last: Option<NaiveDateTime>, quiet, stopped| {
+            move |_: Id, _: NaiveDateTime| RepeatState {
+                last_at: last,
+                quiet_until: quiet,
+                stopped,
+            }
+        };
+        // the due reminder just went out at 10:00
+        let last = Some(t(10, 0));
+        assert!(repeat_reminders(&items, t(10, 0), &[], sent, st(last, None, false)).is_empty());
+        let r = repeat_reminders(&items, t(10, 1), &[], sent, st(last, None, false));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].kind, ReminderKind::Repeat);
+        // not before the due reminder, not twice in a round, not once stopped
+        assert!(
+            repeat_reminders(&items, t(10, 5), &[], |_, _| false, st(last, None, false)).is_empty()
+        );
+        let due_now = Reminder {
+            item: todo.clone(),
+            kind: ReminderKind::Due,
+        };
+        assert!(
+            repeat_reminders(&items, t(10, 5), &[due_now], sent, st(None, None, false)).is_empty()
+        );
+        assert!(repeat_reminders(&items, t(10, 5), &[], sent, st(last, None, true)).is_empty());
+        // snoozed until 10:12: quiet before, back at 10:12 sharp
+        let quiet = Some(t(10, 12));
+        let snoozed = Some(t(10, 2));
+        assert!(
+            repeat_reminders(&items, t(10, 11), &[], sent, st(snoozed, quiet, false)).is_empty()
+        );
+        assert_eq!(
+            repeat_reminders(&items, t(10, 12), &[], sent, st(snoozed, quiet, false)).len(),
+            1
+        );
+        // a to-do that isn't due yet never repeats
+        let later = vec![item("later", t(11, 0))];
+        assert!(repeat_reminders(&later, t(10, 30), &[], sent, st(None, None, false)).is_empty());
     }
 
     #[test]

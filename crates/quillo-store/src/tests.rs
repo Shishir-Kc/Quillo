@@ -498,7 +498,54 @@ fn version_1_files_are_upgraded() {
         .conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 2);
+    assert_eq!(v, 3);
     drop(s);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn repeating_reminders_remember_snooze_and_stop() {
+    use chrono::NaiveDate;
+    use quillo_core::RepeatState;
+    let at = |h, m| {
+        NaiveDate::from_ymd_opt(2026, 12, 14)
+            .unwrap()
+            .and_hms_opt(h, m, 0)
+            .unwrap()
+    };
+    let mut s = store();
+    let p = page(&mut s, "Standup", None);
+    let b = s
+        .create_block(
+            BlockPlace::end_of(p.id),
+            BlockContent::ToDo {
+                text: RichText::plain("Send the deck"),
+                checked: false,
+                due: Some(at(17, 0)),
+            },
+        )
+        .unwrap();
+    let due = at(17, 0);
+    assert_eq!(s.repeat_state(b.id, due).unwrap(), RepeatState::default());
+    s.mark_reminded(b.id, due, at(17, 0)).unwrap();
+    s.mark_reminded(b.id, due, at(17, 1)).unwrap();
+    s.snooze_reminder(b.id, due, at(17, 11)).unwrap();
+    assert_eq!(
+        s.repeat_state(b.id, due).unwrap(),
+        RepeatState {
+            last_at: Some(at(17, 1)),
+            quiet_until: Some(at(17, 11)),
+            stopped: false
+        }
+    );
+    s.stop_repeating(b.id, due).unwrap();
+    assert!(s.repeat_state(b.id, due).unwrap().stopped);
+    // a new due time starts fresh
+    assert_eq!(
+        s.repeat_state(b.id, at(18, 0)).unwrap(),
+        RepeatState::default()
+    );
+    // and deleting the block takes its rows with it
+    s.delete_block(b.id).unwrap();
+    assert_eq!(s.repeat_state(b.id, due).unwrap(), RepeatState::default());
 }

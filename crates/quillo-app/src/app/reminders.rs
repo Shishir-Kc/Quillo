@@ -3,9 +3,9 @@
 
 use super::Quillo;
 use super::blocks::Action;
-use crate::remind::{Event, Notifier, ai};
+use crate::remind::{Act, Event, Notifier, ai};
 use chrono::NaiveDateTime;
-use quillo_core::{BlockContent, DueItem, Id, Reminder, reminder};
+use quillo_core::{BlockContent, DueItem, Id, Reminder, ReminderKind, RepeatState, reminder};
 use std::time::{Duration, Instant};
 
 /// How often the queue is checked while the app is open.
@@ -16,6 +16,8 @@ pub(crate) struct RemindState {
     pub notifier: Option<Notifier>,
     /// Desktop reminders on or off.
     pub enabled: bool,
+    /// Once due, remind every minute until it is opened, snoozed or done.
+    pub repeat: bool,
     /// Where the wording comes from (Auto, Ollama, OpenCode, Off).
     pub ai: ai::AiConfig,
     /// The model in use, as the worker last reported.
@@ -31,11 +33,14 @@ pub(crate) struct RemindState {
 
 impl Default for RemindState {
     fn default() -> Self {
-        let off = std::env::var("QUILLO_REMINDERS")
-            .is_ok_and(|v| matches!(v.trim().to_lowercase().as_str(), "off" | "0" | "false"));
+        let off = |name: &str| {
+            std::env::var(name)
+                .is_ok_and(|v| matches!(v.trim().to_lowercase().as_str(), "off" | "0" | "false"))
+        };
         RemindState {
             notifier: None,
-            enabled: !off,
+            enabled: !off("QUILLO_REMINDERS"),
+            repeat: !off("QUILLO_REPEAT"),
             ai: ai::AiConfig::from_env(),
             ai_label: "Looking for a model".into(),
             upcoming: Vec::new(),
@@ -52,12 +57,13 @@ pub(crate) fn now() -> NaiveDateTime {
 }
 
 impl Quillo {
-    /// Start the notification worker (the window calls this once).
-    pub(crate) fn start_reminders(&mut self) {
-        self.remind.notifier = Some(Notifier::start(
-            self.remind.ai.clone(),
-            crate::remind::desktop_show(),
-        ));
+    /// Start the notification worker (the window calls this once). A button
+    /// pressed on a notification wakes the window through `ctx`.
+    pub(crate) fn start_reminders(&mut self, ctx: &eframe::egui::Context) {
+        let n = Notifier::start(self.remind.ai.clone(), crate::remind::desktop_show());
+        let ctx = ctx.clone();
+        n.set_waker(std::sync::Arc::new(move || ctx.request_repaint()));
+        self.remind.notifier = Some(n);
     }
 
     /// Run every frame: check the queue when it is time, and read what the
@@ -75,6 +81,16 @@ impl Quillo {
                 Event::Failed(why) if !self.remind.told_failure => {
                     self.remind.told_failure = true;
                     self.say(format!("Couldn't show a desktop notification: {why}"));
+                }
+                Event::Acted(act, items) => {
+                    self.handle_act(act, &items, now());
+                    if act == Act::Open {
+                        // bring the window up from behind other windows
+                        use eframe::egui::ViewportCommand;
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
                 }
                 _ => {}
             }
@@ -109,14 +125,40 @@ impl Quillo {
             return Vec::new();
         }
         let store = &self.store;
-        let batch = reminder::due_reminders(&items, now, |b, d, k| {
+        let mut batch = reminder::due_reminders(&items, now, |b, d, k| {
             store.reminder_sent(b, d, k).unwrap_or(true)
         });
+        if self.remind.repeat {
+            let repeats = reminder::repeat_reminders(
+                &items,
+                now,
+                &batch,
+                |b, d| {
+                    store
+                        .reminder_sent(b, d, ReminderKind::Due)
+                        .unwrap_or(false)
+                },
+                |b, d| {
+                    store.repeat_state(b, d).unwrap_or(RepeatState {
+                        stopped: true,
+                        ..Default::default()
+                    })
+                },
+            );
+            batch.extend(repeats);
+            batch.sort_by_key(|r| r.item.due);
+        }
         for r in &batch {
-            let res = self
-                .store
-                .mark_reminder_sent(r.item.block_id, r.item.due, r.kind);
-            self.ok(res);
+            let (b, d) = (r.item.block_id, r.item.due);
+            if r.kind != ReminderKind::Repeat {
+                let res = self.store.mark_reminder_sent(b, d, r.kind);
+                self.ok(res);
+            }
+            if r.kind != ReminderKind::HeadsUp {
+                // the next repeat counts a minute from here
+                let res = self.store.mark_reminded(b, d, now);
+                self.ok(res);
+            }
         }
         if let Some(n) = &self.remind.notifier {
             n.send(batch.clone(), now);
@@ -132,6 +174,70 @@ impl Quillo {
         if let BlockContent::ToDo { text, checked, .. } = b.content {
             self.save_content(id, BlockContent::ToDo { text, checked, due });
         }
+        self.remind.dirty = true;
+    }
+
+    /// A notification button: Open stops the repeats and shows the to-do,
+    /// Snooze keeps it quiet for a while, Done ticks it.
+    pub(crate) fn handle_act(&mut self, act: Act, items: &[DueItem], now: NaiveDateTime) {
+        for item in items {
+            let (b, d) = (item.block_id, item.due);
+            match act {
+                Act::Open => {
+                    let res = self.store.stop_repeating(b, d);
+                    self.ok(res);
+                }
+                Act::Snooze => {
+                    let until = now + chrono::Duration::minutes(reminder::SNOOZE_MINUTES);
+                    let res = self.store.snooze_reminder(b, d, until);
+                    self.ok(res);
+                }
+                Act::Done => self.tick_to_do(b),
+            }
+        }
+        if act == Act::Open
+            && let Some(first) = items.first()
+        {
+            self.open_page(first.page_id);
+            self.focus = Some((first.block_id, super::Caret::End));
+        }
+        self.remind.dirty = true;
+    }
+
+    /// Tick a to-do, wherever it is (its page may not be open).
+    fn tick_to_do(&mut self, id: Id) {
+        let Ok(block) = self.store.block(id) else {
+            return;
+        };
+        if let BlockContent::ToDo { text, due, .. } = block.content {
+            let content = BlockContent::ToDo {
+                text,
+                checked: true,
+                due,
+            };
+            if self.block(id).is_some() {
+                self.save_content(id, content);
+            } else {
+                let res = self.store.update_block(id, content);
+                self.ok(res);
+            }
+        }
+    }
+
+    /// Snooze or stop a due to-do from its due date box in the window.
+    pub(crate) fn quiet_due(&mut self, id: Id, stop: bool) {
+        let Some(BlockContent::ToDo { due: Some(due), .. }) =
+            self.block(id).map(|b| b.content.clone())
+        else {
+            return;
+        };
+        let res = if stop {
+            self.store.stop_repeating(id, due)
+        } else {
+            let until = now() + chrono::Duration::minutes(reminder::SNOOZE_MINUTES);
+            self.store.snooze_reminder(id, due, until)
+        };
+        self.ok(res);
         self.remind.dirty = true;
     }
 
@@ -179,6 +285,19 @@ impl Quillo {
                 }
                 ui.label(
                     egui::RichText::new("10 minutes before, and when it's due")
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                ui.add_enabled_ui(self.remind.enabled, |ui| {
+                    if ui
+                        .checkbox(&mut self.remind.repeat, "Keep reminding every minute")
+                        .changed()
+                    {
+                        self.remind.dirty = true;
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Until you open it, snooze it or tick it")
                         .size(12.0)
                         .color(p.muted),
                 );

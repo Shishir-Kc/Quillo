@@ -788,5 +788,24 @@ fn due_chip(
                     ui.close();
                 }
             });
+            // past due: quiet it without ticking it
+            if due.is_some_and(|d| d <= now) && !checked {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let snooze = format!("Snooze {} min", quillo_core::reminder::SNOOZE_MINUTES);
+                    if ui.button(snooze).clicked() {
+                        push(Action::SnoozeDue(block));
+                        ui.close();
+                    }
+                    if ui
+                        .button("Stop reminders")
+                        .on_hover_text("No more reminders for this date")
+                        .clicked()
+                    {
+                        push(Action::StopDue(block));
+                        ui.close();
+                    }
+                });
+            }
         });
 }

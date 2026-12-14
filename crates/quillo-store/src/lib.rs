@@ -18,14 +18,14 @@ pub use error::{StoreError, StoreResult};
 use chrono::{DateTime, Utc};
 use quillo_core::{
     Block, BlockContent, BlockNode, CoreError, DueItem, Id, Page, PageDetail, ReminderKind,
-    Template, TemplateBlock, new_id, page::validate_title,
+    RepeatState, Template, TemplateBlock, new_id, page::validate_title,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use std::path::Path;
 
 /// The schema version this code writes. Bump it and add a step to
 /// `migrate` when the tables change.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// What to create a page with.
 #[derive(Debug, Clone, Default)]
@@ -102,6 +102,9 @@ impl Store {
         }
         if version < 2 {
             tx.execute_batch(include_str!("schema_v2.sql"))?;
+        }
+        if version < 3 {
+            tx.execute_batch(include_str!("schema_v3.sql"))?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -399,6 +402,78 @@ impl Store {
         Ok(())
     }
 
+    /// Where this to-do's repeating reminder stands.
+    pub fn repeat_state(
+        &self,
+        block_id: Id,
+        due: chrono::NaiveDateTime,
+    ) -> StoreResult<RepeatState> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT last_at, quiet_until, stopped FROM reminder_repeat
+                  WHERE block_id = ?1 AND due = ?2",
+                params![block_id.to_string(), due_key(due)],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((last, quiet, stopped)) = row else {
+            return Ok(RepeatState::default());
+        };
+        Ok(RepeatState {
+            last_at: last.as_deref().map(parse_due_key).transpose()?,
+            quiet_until: quiet.as_deref().map(parse_due_key).transpose()?,
+            stopped,
+        })
+    }
+
+    /// Remember that this to-do just reminded (the due reminder or a repeat).
+    pub fn mark_reminded(
+        &mut self,
+        block_id: Id,
+        due: chrono::NaiveDateTime,
+        at: chrono::NaiveDateTime,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO reminder_repeat (block_id, due, last_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (block_id, due) DO UPDATE SET last_at = excluded.last_at",
+            params![block_id.to_string(), due_key(due), due_key(at)],
+        )?;
+        Ok(())
+    }
+
+    /// Keep this to-do quiet until `until`.
+    pub fn snooze_reminder(
+        &mut self,
+        block_id: Id,
+        due: chrono::NaiveDateTime,
+        until: chrono::NaiveDateTime,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO reminder_repeat (block_id, due, quiet_until) VALUES (?1, ?2, ?3)
+             ON CONFLICT (block_id, due) DO UPDATE SET quiet_until = excluded.quiet_until",
+            params![block_id.to_string(), due_key(due), due_key(until)],
+        )?;
+        Ok(())
+    }
+
+    /// No more repeats for this to-do at this due time. Moving the date
+    /// starts reminders again.
+    pub fn stop_repeating(&mut self, block_id: Id, due: chrono::NaiveDateTime) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO reminder_repeat (block_id, due, stopped) VALUES (?1, ?2, 1)
+             ON CONFLICT (block_id, due) DO UPDATE SET stopped = 1",
+            params![block_id.to_string(), due_key(due)],
+        )?;
+        Ok(())
+    }
+
     /// One block by id.
     pub fn block(&self, id: Id) -> StoreResult<Block> {
         get_block(&self.conn, id)
@@ -544,6 +619,11 @@ fn insert_block(tx: &Transaction, place: BlockPlace, content: BlockContent) -> S
 }
 
 /// How a due time is written in `reminders_sent`.
+fn parse_due_key(s: &str) -> StoreResult<chrono::NaiveDateTime> {
+    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+        .map_err(|e| StoreError::Corrupt(format!("reminder time {s}: {e}")))
+}
+
 fn due_key(due: chrono::NaiveDateTime) -> String {
     due.format("%Y-%m-%dT%H:%M:%S").to_string()
 }

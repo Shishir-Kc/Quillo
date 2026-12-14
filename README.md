@@ -66,9 +66,22 @@ Any to-do can have a due date, and Quillo reminds you on your desktop.
 - Hover a to-do and click **Due** at the end of its line (or click the date
   once it has one). Type the date in plain words and press Enter.
 - Quillo sends a desktop notification 10 minutes before, and another when it's
-  due. Each one goes out once. Ticking the to-do stops them; moving the date
-  starts them again for the new time. A to-do that came due while Quillo was
-  closed is reminded the next time it opens.
+  due. A to-do that came due while Quillo was closed is reminded the next time
+  it opens.
+- Once it's due, Quillo keeps reminding you **every minute** until you deal
+  with it. The notification has three buttons:
+  - **Open** brings Quillo up on that to-do and stops the repeats (it still
+    shows as overdue). Clicking the notification itself does the same.
+  - **Snooze 10 min** keeps it quiet for 10 minutes, then the repeats start
+    again.
+  - **Done** ticks the to-do (only offered when the notification is about one
+    to-do).
+- Ticking the to-do stops everything; moving the date starts again for the new
+  time. The to-do's due date box also has **Snooze 10 min** and **Stop
+  reminders** once it's past due.
+- The buttons work on Linux and the BSDs (any desktop that follows the
+  freedesktop notification spec). On Windows and macOS the notifications show
+  as text only, so use the due date box in the window instead.
 - **Upcoming**, at the bottom of the sidebar, lists the to-dos with dates,
   soonest first. Click one to open its page.
 - The bell at the top of the sidebar turns reminders off and picks where their
@@ -92,7 +105,8 @@ Dates it understands (`crates/quillo-core/src/due.rs`):
 A reminder works with no model at all: it lists the to-dos, their pages and
 when they are due. If a model is there, Quillo asks it for one short, friendly
 line instead, and falls back to the plain text if the model is slow (60
-seconds) or fails. The bell menu shows which model is in use.
+seconds) or fails. The every-minute repeats always use plain text, so no model
+is asked every minute. The bell menu shows which model is in use.
 
 The order, in the default mode:
 
@@ -115,6 +129,7 @@ Settings, all optional, read when Quillo starts:
 | Variable | Does |
 |---|---|
 | `QUILLO_REMINDERS=off` | start with reminders off |
+| `QUILLO_REPEAT=off` | start without the every-minute repeats |
 | `QUILLO_AI` | `auto` (default), `ollama`, `opencode` or `off` |
 | `OLLAMA_HOST` | Ollama's address, as Ollama itself reads it |
 | `QUILLO_OLLAMA_MODEL` | which Ollama model to use |
@@ -185,6 +200,8 @@ crates/
   upgrades older files. Version 2 added `reminders_sent`
   (`schema_v2.sql`), which remembers each reminder that went out so it never
   goes out twice.
+- Version 3 added `reminder_repeat` (`schema_v3.sql`): for each due to-do,
+  when it last reminded, when a snooze ends, and whether it was stopped.
 - A to-do's due date is part of its JSON (`"due": "2026-12-30T09:00:00"`), in
   local time with no time zone, like a calendar's "9 AM".
 
